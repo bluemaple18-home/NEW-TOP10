@@ -80,3 +80,18 @@
 - runner 的 `worktree_unchanged` 為 null，不能補造為 true；Mainline 另觀測當時同 pin 的 Git status 乾淨，兩者分開保存。
 - 已將全部必要 ignored 審查資料匯出至 `<evidence-root>/cc-review-20261125/`。native archive 回 `The task's primary checkout cannot be removed`；原始 TOP10 checkout 也不適用 linked-worktree attach。臨時外接 worktree 暫留，未用 raw Git／刪目錄繞過平台保護；無存活審查程序。路徑為 `/Volumes/VibeCode/Development/Codex-Worktrees/top10-guard-cc-review/ai-core`。
 - 本次沒有重跑 daily、重送 GPT／Gemini、部署新程式或 push。CC failure 回執為 `cc-review-20261125/runner-failure.json`，界線與保存 hash 為同目錄 `status.json`。
+
+## 後續小包排障與最新 CC 狀態
+
+- **最新：小包原入口已驗通，CC 程式審查僅部分完成；其餘被 provider 五小時額度阻擋。** 不再將舊的 `NOT_REVIEWED_TIMEOUT` 當作全部最新狀態。
+- 用原 `pty_command`／`run_process_group`，將舊 354,803-byte 包送給本機 stdin reader，約 0.028 秒返回，byte/hash 完全一致；這一步未呼叫模型。只能排除該檔案傳入接縫卡住，不能證明 Claude 已收到舊大包。
+- 542-byte schema-only 小包沿原 Opus/xhigh、300 秒 runner 成功；prompt receipt、outer/schema 與工作區前後一致均已驗證。它只是送收 probe，**不是程式 GO**。
+- 7,462-byte B2 輸入拒絕小包取得真正 CC `PASS_WITH_MAINLINE_FILTER`，0 個 P0/P1、5 個 P2/P3。範圍只含 `build_daily_events`／`status_rejection_reason`；沒有把完整 CLI、recover 或部署算進去。
+- Mainline 核對兩項條件性 P2：正式 runner 會在 exit 0 前寫同日 summary，且 `_now()` 使用完整 `datetime.now(timezone.utc).isoformat()`，不是截去小數秒；不以 floor 時間來弱化同秒舊 status 的拒絕。其餘舊 errors／失敗 steps 與 artifact 標示問題留為診斷 residual，未改碼。完整逐條處置見 `cc-small-packet-diagnosis-20261125/b2-mainline-filter.json`。
+- 另一個 7,795-byte CLI 小包雖有回覆，但 Mainline 把 daily 的目錄/PID鎖錯寫成 publish 的 FD 鎖，並漏給鎖本體。**該包未被 Mainline 採用，不算 CLI 審查通過。** 這是材料製作失誤，不歸咎產品；相關回覆仍保存。
+- Owner 已明示固定 snapshot 的 Read-only 授權：四個邊界各最多一輪、Opus/xhigh、每輪 300 秒／US$4；禁止 Bash/Write/Edit/Web/MCP 與 production。11 份 source/test hash 保持固定，未再塞整包；短提示只指向索引與指定邊界。
+- 第一個 Read 邊界在約 1.5 秒被 provider 拒絕：`rateLimitType=five_hour`、`status=rejected`，CLI 顯示五小時限額已滿。此請求 input/output tokens 均 0、沒有任何 Read、`is_error=true`，所以即使 outer subtype 寫 success，也沒有有效 review。該拒絕回報費用為 0，不能據此推算前面所有呼叫費用。
+- provider 的 `resetsAt=1795632600` 對應 **2026-11-26 02:50（台北）**；其餘 cache／empty recover／daily recovery 三輪未啟動。沒有換帳號、API、模型或啟用超額費用繞過，沒有排自動重試。
+- **原 355KB 逾時根因仍 UNKNOWN**：目前只證明原入口對小包有效，以及最新 Read 嘗試被額度拒絕；不能把後來的 quota 或「卡太大」倒推為原逾時的已證根因。
+- 證據：`cc-small-packet-diagnosis-20261125/status.json`、`cc-readonly-results-20261125/b2-binding-read/report.json`／`trace.jsonl`、`cc-readonly-authorization.json`。有效小包與錯誤小包均有分開保全，不用 probe 或未採用的回覆填滿審查欄位。
+- 接續時沿既有授權先核對 quota、snapshot hash 與未完成邊界；授權範圍未變則不重問 Read，不重做已接受的 B2 輸入拒絕 review。完整四個邊界與嚴格盲審程序仍不得宣稱完成。正式程式、runtime、daily 與排程未變。
