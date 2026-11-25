@@ -68,3 +68,15 @@
 ## 後續
 
 本次 daily 已完成實收驗收，不再補跑或重送。B1 實際 writer attribution 與今日 review／研究 6 節點留待原範圍裁決，不自行擴成新 packet 的外部送出。已查共用 cache gate、native cache router 與 host sensor：既有 APFS attribution 是容量差值，不是刪除者事件；不拿它冒充 writer，也不在本輪加 OS watcher 或服務。其他未提交差異及回復材料保留，無人 review 維持禁用。
+
+## Owner 詢問 CC review 後的實況
+
+- **CC 審查未完成：`NOT_REVIEWED_TIMEOUT`，沒有有效 verdict／findings，不能標 GO。** 前面的兩名獨立審查都是 Codex 子代理，不是 CC。
+- 已查既有 `claude_review_runner.py`，原生 binary／auth preflight PASS：Claude Code 2.1.332、first-party Claude.ai Pro；沒有保存帳號或 credential。
+- Mainline 起初選錯 product root，canonical schema 被原 runner 以 `MISSING_SCHEMA_FILE` 擋下；另自行多加的 external-only 包裝使原生 PTY／auth preflight 失敗。兩者均未呼叫審查模型，不歸咎候選程式。
+- 保留原 ai-core WIP，透過 native 工具在外接建立乾淨臨時 worktree，固定 ai-core `62943892` 與 TOP10 `5491221` 的 11 個 source／test 變更。資料包未含其他 Reviewer verdict、Discord 原文、credential 或其他 WIP。
+- 沿原 runner 的零工具／plan／safe-mode／restricted 設定執行一輪 `maximum_intensity / opus / xhigh`，上限 US$4／300 秒。用原 lifecycle 一般模式管理外接暫存，沒有改動正式守門員設定。
+- 真實結果為 `fail_closed: TIMEOUT`、`TIMEOUT_SIGTERM_REAPED`、`process_group_residual=false`；正規化輸出 0 bytes。無法確認模型已收到完整 prompt，也不知道實際模型費用；逾時根因 UNKNOWN，不逕稱 CC 只是太慢。沒有自動加時或第二輪。
+- runner 的 `worktree_unchanged` 為 null，不能補造為 true；Mainline 另觀測當時同 pin 的 Git status 乾淨，兩者分開保存。
+- 已將全部必要 ignored 審查資料匯出至 `<evidence-root>/cc-review-20261125/`。native archive 回 `The task's primary checkout cannot be removed`；原始 TOP10 checkout 也不適用 linked-worktree attach。臨時外接 worktree 暫留，未用 raw Git／刪目錄繞過平台保護；無存活審查程序。路徑為 `/Volumes/VibeCode/Development/Codex-Worktrees/top10-guard-cc-review/ai-core`。
+- 本次沒有重跑 daily、重送 GPT／Gemini、部署新程式或 push。CC failure 回執為 `cc-review-20261125/runner-failure.json`，界線與保存 hash 為同目錄 `status.json`。
