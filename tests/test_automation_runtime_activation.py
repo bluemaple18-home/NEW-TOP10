@@ -3615,6 +3615,302 @@ def _assert_source_old(env: dict) -> None:
     assert env["hold"].read_bytes() == env["hold_bytes"]
 
 
+@pytest.fixture
+def same_root_recovery_env(source_transition_env: dict) -> dict:
+    """沿用真 Git／已 reap PG；容量 command 僅模擬，須另排原生外接驗收。"""
+    env = source_transition_env
+    env["receipt"].parent.mkdir(parents=True, exist_ok=True)
+    runtime = env["runtime"]
+    latest = runtime / "logs/storage_safety/daily_latest.json"
+    stopped = json.loads(latest.read_bytes())
+    stopped.update(schema_version="top10-storage-guard-receipt.v1", status="STOPPED",
+                   invocation_id="daily-recovery-fixture", restart_denied=True,
+                   final_process_group_quiescent=True,
+                   reasons=["EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED"])
+    raw = (json.dumps(stopped, indent=2, sort_keys=True) + "\n").encode()
+    archive = runtime / "logs/storage_safety/receipts/daily/daily-recovery-fixture.json"
+    archive.parent.mkdir(parents=True)
+    archive.write_bytes(raw)
+    latest.write_bytes(raw)
+    marker = runtime / "logs/storage_safety/restart_denied/daily.json"
+    marker.write_text(json.dumps({
+        "schema_version": "top10-storage-restart-denied.v1", "job": "daily",
+        "automatic_clear_allowed": False, "reasons": stopped["reasons"],
+        "root_invocation_id": stopped["invocation_id"],
+        "root_receipt_path": str(archive.relative_to(runtime)),
+        "root_receipt_sha256": activation.sha256_bytes(raw), "root_receipt": stopped,
+    }))
+    marker_bytes, marker_inode = marker.read_bytes(), marker.stat().st_ino
+    capacity = {"decision": "PASS", "guard_stop": False, "managed_decision": "PASS"}
+
+    def run(command):
+        if command[0] == str(runtime / ".venv/bin/python"):
+            # 准入必須在入口內、target guard lock 持有時執行，不能沿用 shell 的 PASS。
+            with (runtime / "logs/storage_safety/daily.lock").open("r+") as other:
+                with pytest.raises(BlockingIOError):
+                    activation.fcntl.flock(other.fileno(), activation.fcntl.LOCK_EX | activation.fcntl.LOCK_NB)
+            return activation.CommandResult(0, json.dumps(capacity))
+        return env["runner"](command)
+
+    def build(**kwargs):
+        return activation.ActivationTransaction(
+            source_root=env["source"], runtime_root=runtime, accepted_commit=env["old"],
+            launch_agents_dir=env["agents"], expected_old_root=runtime,
+            receipt_path=env["receipt"], target_jobs=("daily",),
+            launchctl_bin="launchctl", plutil_bin="plutil", domain="gui/999",
+            command_runner=run, **kwargs,
+        )
+
+    return {**env, "build_recovery": build, "marker": marker, "marker_bytes": marker_bytes,
+            "marker_inode": marker_inode, "archive": archive, "archive_bytes": raw,
+            "capacity": capacity}
+
+
+@pytest.mark.parametrize("fail_parent_sync", [False, True])
+def test_same_root_recovery_backup_parent_durable_before_clear(
+        same_root_recovery_env: dict, monkeypatch, fail_parent_sync: bool) -> None:
+    """父目錄項須在接管 marker 前同步；失敗時原 marker 與服務保持原狀。"""
+    env = same_root_recovery_env
+    backup_dir = env["receipt"].parent / f"{env['receipt'].stem}.prestate"
+    original_sync = activation.ActivationTransaction._fsync_parent_directory
+    original_rename = activation.os.rename
+    synced = []
+    captured = []
+
+    def sync(path):
+        if path == backup_dir:
+            if fail_parent_sync:
+                raise OSError("injected backup parent fsync failure")
+            assert (backup_dir / "daily.denial.json").read_bytes() == env["marker_bytes"]
+            assert (backup_dir / "daily.root-receipt.json").read_bytes() == env["archive_bytes"]
+            synced.append(path)
+        return original_sync(path)
+
+    def rename(source, destination, *args, **kwargs):
+        if Path(source) == env["marker"]:
+            assert synced == [backup_dir]
+            captured.append(source)
+        return original_rename(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(activation.ActivationTransaction, "_fsync_parent_directory", staticmethod(sync))
+    monkeypatch.setattr(activation.os, "rename", rename)
+    tx = env["build_recovery"](allow_same_root_daily_denial_recovery=True)
+    if fail_parent_sync:
+        assert tx.run() == "ROLLED_BACK_NO_GO"
+        assert env["marker"].read_bytes() == env["marker_bytes"]
+        assert env["marker"].stat().st_ino == env["marker_inode"]
+        assert captured == []
+        assert env["runner"].states == env["before"]
+    else:
+        assert tx.run() == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+        assert len(captured) == 1
+        assert not env["marker"].exists()
+
+
+def test_same_root_recovery_refuses_new_receipt_ancestors(same_root_recovery_env: dict) -> None:
+    """不允許恢復流程新建尚未持久化的 evidence 祖先目錄。"""
+    env = same_root_recovery_env
+    absent = env["receipt"].parent / "new-evidence-parent" / "nested"
+    with pytest.raises(activation.ActivationError, match="父目錄必須預先存在"):
+        activation.ActivationTransaction(
+            source_root=env["source"], runtime_root=env["runtime"],
+            accepted_commit=env["old"], launch_agents_dir=env["agents"],
+            expected_old_root=env["runtime"], receipt_path=absent / "recovery.json",
+            target_jobs=("daily",), allow_same_root_daily_denial_recovery=True,
+            command_runner=env["runner"], domain="gui/999")
+    assert not absent.parent.exists()
+    assert env["marker"].read_bytes() == env["marker_bytes"]
+    assert env["runner"].states == env["before"]
+
+
+def test_same_root_recovery_success(same_root_recovery_env: dict) -> None:
+    env = same_root_recovery_env
+    before = {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")}
+    tx = env["build_recovery"](allow_same_root_daily_denial_recovery=True)
+    assert tx.run() == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+    assert not env["marker"].exists()
+    assert env["archive"].read_bytes() == env["archive_bytes"]
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    assert env["runner"].states == env["before"]
+    assert {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")} == before
+    assert not any(op == "kickstart" for op, _ in env["runner"].calls)
+    evidence = json.loads(env["receipt"].read_bytes())["same_root_recovery"]
+    assert Path(evidence["marker_backup"]).read_bytes() == env["marker_bytes"]
+    assert Path(evidence["receipt_backup"]).read_bytes() == env["archive_bytes"]
+
+
+@pytest.mark.parametrize("failure", ["no_flag", "missing_receipt", "hash", "not_stopped",
+    "missing_pg", "not_quiescent", "active_pg", "unresolved", "owner_hold", "capacity",
+    "managed_capacity", "guard_lock", "marker_symlink", "marker_drift", "running"])
+def test_same_root_recovery_refuses_missing_evidence(same_root_recovery_env: dict,
+                                                    monkeypatch, failure: str) -> None:
+    from app import storage_safety as guard
+    env = same_root_recovery_env
+    marker, archive = env["marker"], env["archive"]
+    held = None
+    hook = activation.noop_fault_hook
+    if failure == "missing_receipt":
+        archive.unlink()
+    elif failure in ("hash", "not_stopped", "missing_pg", "not_quiescent", "owner_hold"):
+        denial = json.loads(marker.read_bytes())
+        receipt = json.loads(archive.read_bytes())
+        if failure == "hash":
+            denial["root_receipt_sha256"] = "0" * 64
+        elif failure == "owner_hold":
+            denial["reasons"].append("OWNER_HOLD")
+        else:
+            if failure == "not_stopped": receipt["status"] = "OK"
+            if failure == "missing_pg": receipt["process_group_identity"] = None
+            if failure == "not_quiescent": receipt["final_process_group_quiescent"] = False
+            raw = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()
+            archive.write_bytes(raw)
+            denial.update(root_receipt=receipt, root_receipt_sha256=activation.sha256_bytes(raw))
+        marker.write_text(json.dumps(denial))
+    elif failure == "active_pg":
+        monkeypatch.setattr(guard, "process_group_is_quiescent", lambda _: False)
+    elif failure == "unresolved":
+        claim = archive.with_name("pending.json")
+        claim.write_text(json.dumps({"schema_version": guard.INVOCATION_CLAIM_SCHEMA_VERSION}))
+    elif failure == "capacity":
+        env["capacity"]["guard_stop"] = True
+    elif failure == "managed_capacity":
+        env["capacity"]["managed_decision"] = "FAIL"
+    elif failure == "guard_lock":
+        held = (env["runtime"] / "logs/storage_safety/daily.lock").open("a+")
+        activation.fcntl.flock(held.fileno(), activation.fcntl.LOCK_EX | activation.fcntl.LOCK_NB)
+    elif failure == "marker_symlink":
+        marker.unlink()
+        marker.symlink_to(env["hold"])
+    elif failure == "marker_drift":
+        def hook(event, job):
+            if event == "before_denial_clear":
+                marker.unlink()
+                marker.write_bytes(env["marker_bytes"])
+    elif failure == "running":
+        env["runner"].states["com.new-top10.daily"]["running"] = True
+    before = marker.read_bytes()
+    try:
+        tx = env["build_recovery"](allow_same_root_daily_denial_recovery=failure != "no_flag",
+                                    fault_hook=hook)
+        assert tx.run() != "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+    finally:
+        if held is not None: held.close()
+    assert marker.read_bytes() == before
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    assert not any(op in ("bootout", "bootstrap", "kickstart") for op, _ in env["runner"].calls)
+
+
+@pytest.mark.parametrize("failure", ["after_denial_clear", "after_bootout_mutation_before_probe",
+    "after_bootstrap_mutation_before_probe", "INT", "TERM", "rename_after", "clear_fsync", "new_denial", "capture_race"])
+def test_same_root_recovery_compensates(same_root_recovery_env: dict, monkeypatch,
+                                      failure: str) -> None:
+    env = same_root_recovery_env
+    marker = env["marker"]
+    new = b'{"reason":"NEW_DENIAL"}\n'
+    def hook(event, job):
+        target = "after_denial_clear" if failure in ("INT", "TERM", "new_denial") else failure
+        if event == target:
+            if failure in ("INT", "TERM"):
+                os.kill(os.getpid(), signal.SIGINT if failure == "INT" else signal.SIGTERM)
+                return  # 僅由 signal／下一個 safe point 驅動中止，禁止例外代替訊號。
+            if failure == "new_denial": marker.write_bytes(new)
+            raise activation.ActivationError("same-root injected failure")
+    if failure in ("rename_after", "capture_race"):
+        rename = activation.os.rename
+        def partial(src, dst, *args, **kwargs):
+            if src == marker and failure == "capture_race":
+                marker.unlink()
+                marker.write_bytes(new)
+            result = rename(src, dst, *args, **kwargs)
+            if src == marker and failure == "rename_after":
+                raise OSError("rename completed before failure")
+            return result
+        monkeypatch.setattr(activation.os, "rename", partial)
+    elif failure == "clear_fsync":
+        fsync = activation.ActivationTransaction._fsync_parent_directory
+        failed = False
+        def partial_fsync(path):
+            nonlocal failed
+            if path == marker and not marker.exists() and not failed:
+                failed = True
+                raise OSError("clear parent fsync failed")
+            return fsync(path)
+        monkeypatch.setattr(activation.ActivationTransaction, "_fsync_parent_directory", staticmethod(partial_fsync))
+    tx = env["build_recovery"](allow_same_root_daily_denial_recovery=True, fault_hook=hook)
+    status = tx.run()
+    if failure in ("new_denial", "capture_race"):
+        assert status == "ROLLBACK_VERIFICATION_FAILED"
+        assert marker.read_bytes() == new
+        assert tx.new_denial_preserved
+    else:
+        assert status == "ROLLED_BACK_NO_GO"
+        assert marker.read_bytes() == env["marker_bytes"]
+        assert marker.stat().st_ino == env["marker_inode"]
+        assert env["runner"].states == env["before"]
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    assert env["archive"].read_bytes() == env["archive_bytes"]
+
+
+@pytest.mark.parametrize("change", ["scope", "root", "source_transition", "environment"])
+def test_same_root_recovery_flag_is_narrow(same_root_recovery_env: dict, change: str) -> None:
+    env = same_root_recovery_env
+    args = dict(source_root=env["source"], runtime_root=env["runtime"],
+                accepted_commit=env["old"], launch_agents_dir=env["agents"],
+                expected_old_root=env["runtime"], receipt_path=env["receipt"],
+                target_jobs=("daily",), allow_same_root_daily_denial_recovery=True)
+    if change == "scope": args["target_jobs"] = ("external-review-preflight",)
+    if change == "root": args["expected_old_root"] = env["source"]
+    if change == "source_transition": args["previous_commit"] = env["old"]
+    if change == "environment": args["environment_root"] = env["runtime"] / ".venv"
+    with pytest.raises(activation.ActivationError):
+        activation.ActivationTransaction(**args)
+    assert env["marker"].read_bytes() == env["marker_bytes"]
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+
+
+def test_parse_args_same_root_recovery_is_explicit(monkeypatch) -> None:
+    args = ["activate", "--runtime-root", "/runtime", "--accepted-commit", ACCEPTED_SHA,
+            "--expected-old-root", "/runtime", "--receipt", "/evidence/activation.json", "--job", "daily"]
+    monkeypatch.setattr(sys, "argv", args)
+    assert activation.parse_args().allow_same_root_daily_denial_recovery is False
+    monkeypatch.setattr(sys, "argv", [*args, "--allow-same-root-daily-denial-recovery"])
+    assert activation.parse_args().allow_same_root_daily_denial_recovery is True
+
+
+@pytest.mark.parametrize("failure", ["backup_inode", "receipt_durability"])
+def test_same_root_recovery_durable_boundary(same_root_recovery_env: dict, monkeypatch,
+                                           failure: str) -> None:
+    env = same_root_recovery_env
+    def hook(event, job):
+        if failure == "backup_inode" and event == "after_denial_clear":
+            backup = env["receipt"].parent / f"{env['receipt'].stem}.prestate/daily.denial.json"
+            backup.unlink()
+            backup.write_bytes(env["marker_bytes"])
+            raise activation.ActivationError("backup replaced with same bytes")
+    if failure == "receipt_durability":
+        fsync = activation.os.fsync
+        failed = False
+        def partial(fd):
+            nonlocal failed
+            if not failed and env["receipt"].exists() and stat.S_ISDIR(os.fstat(fd).st_mode):
+                failed = True
+                raise OSError("receipt rename completed but durability unknown")
+            return fsync(fd)
+        monkeypatch.setattr(activation.os, "fsync", partial)
+    tx = env["build_recovery"](allow_same_root_daily_denial_recovery=True, fault_hook=hook)
+    if failure == "backup_inode":
+        assert tx.run() == "ROLLBACK_VERIFICATION_FAILED"
+        assert not env["marker"].exists()  # 不拿同 bytes 的其他 inode 冒充原 marker。
+        assert env["runner"].states["com.new-top10.daily"]["loaded"] is False
+    else:
+        assert tx.run() == "ROLLED_BACK_NO_GO"
+        assert env["marker"].stat().st_ino == env["marker_inode"]
+        assert env["marker"].read_bytes() == env["marker_bytes"]
+        assert env["runner"].states == env["before"]
+        assert json.loads(env["receipt"].read_bytes())["status"] == "RECOVERY_ATTEMPTED_NOT_ACCEPTED"
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+
+
 @pytest.mark.parametrize("native_status", ["(pe)", "(unknown)"])
 def test_source_inventory_native_pe_preserves_fail_closed(source_transition_env: dict, native_status: str) -> None:
     """真 host 的原生 pe 欄位仍須盤點服務；未知欄位不可放行。"""

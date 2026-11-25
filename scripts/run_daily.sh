@@ -43,7 +43,6 @@ mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/daily_$(date +%Y%m%d).log"
 LOCK_DIR="$LOG_DIR/daily.lock"
 LOCK_PID_FILE="$LOCK_DIR/pid"
-WRAPPER_STARTED_AT_EPOCH="$(date +%s)"
 TOP10_RESOURCE_PROFILE="${TOP10_RESOURCE_PROFILE:-standard}"
 export TOP10_RESOURCE_PROFILE
 RUN_DATE="${TOP10_RUN_DATE:-$(date +%F)}"
@@ -92,6 +91,9 @@ acquire_daily_lock() {
 }
 
 acquire_daily_lock
+
+# 高精度起點在單寫鎖內取得，拒絕同日、甚至同秒的舊 status。
+WRAPPER_STARTED_AT_EPOCH="$("${RUNNER_CMD[@]}" -c 'import time; print(time.time())')"
 
 echo "========================================" | tee -a "$LOG_FILE"
 echo "🚀 開始每日自動執行 - $(date)" | tee -a "$LOG_FILE"
@@ -163,7 +165,8 @@ else
 fi
 
 set +e
-"${RUNNER_CMD[@]}" scripts/record_top10_daily_status_events.py --run-date "$RUN_DATE" --status "$STATUS_PATH" >> "$LOG_FILE" 2>&1
+"${RUNNER_CMD[@]}" scripts/record_top10_daily_status_events.py --run-date "$RUN_DATE" --status "$STATUS_PATH" \
+  --min-started-at-epoch "$WRAPPER_STARTED_AT_EPOCH" --runner-exit-code "$RUN_EXIT_CODE" >> "$LOG_FILE" 2>&1
 STATUS_EVENT_EXIT_CODE=$?
 set -e
 if [ "$STATUS_EVENT_EXIT_CODE" -eq 0 ]; then

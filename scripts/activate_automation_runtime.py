@@ -12,6 +12,7 @@ import os
 import plistlib
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,12 +27,15 @@ import yaml
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
+if str(SCRIPT_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 from validate_runtime_checkout import RuntimeCheckoutError, validate_runtime_checkout  # noqa: E402
 
 
 SCHEMA_VERSION = "top10.automation-runtime-activation.v1"
 MAX_RECORDED_SIGNALS = 2
+SAME_ROOT_RECOVERABLE_REASONS = ["EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED"]
 LEGACY_DEFAULT_TARGET_JOBS = (
     "daily",
     "external-review-preflight",
@@ -158,6 +162,7 @@ class ActivationTransaction:
         allow_dormant_target_activation: bool = False,
         allow_enabled_unloaded_target_activation: bool = False,
         previous_commit: str | None = None,
+        allow_same_root_daily_denial_recovery: bool = False,
     ) -> None:
         requested_jobs = (
             LEGACY_DEFAULT_TARGET_JOBS
@@ -202,6 +207,20 @@ class ActivationTransaction:
         self.launch_agents_dir = launch_agents_dir.resolve()
         self.expected_old_root = expected_old_root.resolve()
         self.receipt_path = receipt_path.resolve()
+        self.allow_same_root_daily_denial_recovery = allow_same_root_daily_denial_recovery
+        self.recovery_evidence: dict = {}
+        self._recovery_parents: dict[Path, tuple[int, int]] = {}
+        self._recovery_clear_armed = False
+        if allow_same_root_daily_denial_recovery and (
+            requested_jobs != ("daily",) or self.runtime_root != self.expected_old_root
+            or previous_commit is not None or environment_root is not None
+            or allow_dormant_target_activation or allow_enabled_unloaded_target_activation
+            or self.receipt_path.is_relative_to(self.runtime_root)
+        ):
+            raise ActivationError("same-root recovery 僅允許明示單選 daily、原生環境且不切換 source，receipt 須位於 root 外")
+        if allow_same_root_daily_denial_recovery and not self.receipt_path.parent.is_dir():
+            # 此窄入口不建立 evidence 祖先；只在既存父目錄下建立並同步本輪備份。
+            raise ActivationError("same-root recovery receipt 父目錄必須預先存在")
         self.launchctl_bin = launchctl_bin
         self.plutil_bin = plutil_bin
         self.domain = domain or f"gui/{os.getuid()}"
@@ -891,6 +910,11 @@ class ActivationTransaction:
                 template_name=template_name,
             )
             new_storage_identity = self._plist_storage_identity(new_bytes)
+            if self.allow_same_root_daily_denial_recovery:
+                if old_storage_identity != "daily" or new_storage_identity != "daily":
+                    raise ActivationError("same-root recovery 禁止 storage identity 遷移")
+                # 恢復只重載既有 actor；不把模板或環境更新偷渡成 recovery。
+                new_bytes = old_bytes
 
             old_denial = self._denial_path(old_root, old_storage_identity)
             new_denial = self._denial_path(self.runtime_root, new_storage_identity)
@@ -923,11 +947,19 @@ class ActivationTransaction:
                     "舊 storage identity 已有 restart-denied；禁止 identity 遷移時清除: "
                     f"{old_storage_identity} sha256={old_denial_sha256}"
                 )
-            if new_denial.exists():
+            if new_denial.exists() and not self.allow_same_root_daily_denial_recovery:
                 raise ActivationError(
                     f"accepted runtime 已有 restart-denied；拒絕覆寫或隱藏新證據: {new_denial}"
                 )
             self._acquire_old_identity_lock(self.jobs[-1])
+            if self.allow_same_root_daily_denial_recovery:
+                _, marker_identity = self._read_recovery_file(new_denial)
+                self.recovery_evidence = {
+                    "root_identity": self._path_identity(self.runtime_root),
+                    "marker_identity": marker_identity,
+                    "marker_sha256": old_denial_sha256,
+                    "attestation": "REQUIRES_PROCESS_EXIT_STATUS_AND_LIVE_TOPOLOGY",
+                }
 
         self._event("preflight_complete", detail=f"commit={self.canonical_commit}")
 
@@ -1253,7 +1285,11 @@ class ActivationTransaction:
         for job in self.jobs:
             self._safe_point(f"before_denial_lock:{job.guard_name}")
             lock_path = runtime_dir / f"{job.new_storage_identity}.lock"
-            handle = lock_path.open("a+")
+            if self.allow_same_root_daily_denial_recovery:
+                self._recovery_path(lock_path)
+                handle = os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
+            else:
+                handle = lock_path.open("a+")
             self._denial_lock_handles[job.guard_name] = handle
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1266,12 +1302,211 @@ class ActivationTransaction:
             new_marker = self._denial_path(
                 self.runtime_root, job.new_storage_identity
             )
-            if new_marker.exists():
+            if self.allow_same_root_daily_denial_recovery:
+                self.recovery_evidence["lock_identity"] = self._path_identity(lock_path)
+                self._validate_recovery(job)
+            elif new_marker.exists():
                 raise ActivationError(
                     f"accepted runtime denial 在 preflight 後出現，拒絕覆寫: {job.guard_name}"
                 )
             self._safe_point(f"after_denial_lock:{job.guard_name}")
         self._event("denial_writer_locks_acquired")
+
+    def _recovery_path(self, path: Path) -> Path:
+        from app.storage_safety import _safe_root_path
+        if self.runtime_root.resolve(strict=True) != self.runtime_root:
+            raise ActivationError("same-root recovery root／ancestor symlink 漂移")
+        current = self.runtime_root
+        for part in ("", *path.relative_to(self.runtime_root).parts[:-1]):
+            current = current / part
+            info = current.lstat()
+            identity = (info.st_dev, info.st_ino)
+            if (not stat.S_ISDIR(info.st_mode)
+                    or info.st_dev != self.runtime_root.stat().st_dev
+                    or self._recovery_parents.setdefault(current, identity) != identity):
+                raise ActivationError("same-root recovery pinned parent 漂移")
+        return _safe_root_path(self.runtime_root, str(path.relative_to(self.runtime_root)))
+
+    def _read_recovery_file(self, path: Path) -> tuple[bytes, tuple[int, int]]:
+        self._recovery_path(path)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024**2:
+                raise ActivationError("recovery evidence 必須為有界普通檔")
+            raw = handle.read(4 * 1024**2 + 1)
+            identity = (info.st_dev, info.st_ino)
+            self._recovery_path(path)
+            final = path.lstat()
+            if len(raw) > 4 * 1024**2 or (final.st_dev, final.st_ino) != identity:
+                raise ActivationError("recovery evidence 讀取中漂移")
+            return raw, identity
+
+    def _validate_recovery(self, job: JobState) -> tuple[Path, bytes]:
+        """每次清除前驗同一 root／鎖／原 marker／STOPPED PG；不接受 shell PASS。"""
+        from app.storage_safety import (
+            ProcessGroupIdentity, process_group_is_quiescent, _unresolved_invocation_archive,
+            _marker_root_receipt_path, _receipt_matches_denial_marker,
+        )
+        evidence = self.recovery_evidence
+        validate_runtime_checkout(self.source_root, self.runtime_root, self.accepted_commit)
+        if ((self.runtime_root / ".venv").is_symlink()
+                or self._path_identity(self.runtime_root) != evidence["root_identity"]
+                or job.installed_path.read_bytes() != job.old_bytes):
+            raise ActivationError("same-root recovery root／actor 漂移")
+        lock = self.runtime_root / "logs/storage_safety/daily.lock"
+        self._recovery_path(lock)
+        held = os.fstat(self._denial_lock_handles[job.guard_name].fileno())
+        if (held.st_dev, held.st_ino) != evidence["lock_identity"] or self._path_identity(lock) != evidence["lock_identity"]:
+            raise ActivationError("same-root recovery guard lock 漂移")
+        marker = self._denial_path(self.runtime_root, "daily")
+        raw, identity = self._read_recovery_file(marker)
+        if identity != evidence["marker_identity"] or sha256_bytes(raw) != evidence["marker_sha256"]:
+            raise ActivationError("same-root recovery marker inode／hash 漂移")
+        denial = json.loads(raw)
+        if (denial.get("schema_version") != "top10-storage-restart-denied.v1"
+                or denial.get("job") != "daily" or denial.get("automatic_clear_allowed") is not False
+                or denial.get("reasons") != SAME_ROOT_RECOVERABLE_REASONS
+                or denial.get("unknown_changed_paths") or denial.get("registered_unmetered_changed_paths")):
+            raise ActivationError("same-root recovery 不允許此 denial／OWNER_HOLD")
+        receipt_path = _marker_root_receipt_path(self.runtime_root, denial)
+        if receipt_path is None:
+            raise ActivationError("same-root recovery 缺 root receipt binding")
+        receipt_raw, receipt_identity = self._read_recovery_file(receipt_path)
+        receipt = _receipt_matches_denial_marker(receipt_raw, denial)
+        if (receipt is None or receipt.get("schema_version") != "top10-storage-guard-receipt.v1"
+                or receipt.get("reasons") != SAME_ROOT_RECOVERABLE_REASONS
+                or receipt.get("final_process_group_quiescent") is not True
+                or receipt.get("child_spawned") is not True or receipt.get("restart_denied") is not True
+                or not receipt.get("process_group_identity")
+                or ("root_receipt" in denial and denial["root_receipt"] != receipt)):
+            raise ActivationError("same-root recovery STOPPED receipt 證據不足")
+        if evidence.get("receipt_identity", receipt_identity) != receipt_identity:
+            raise ActivationError("same-root recovery root receipt inode 漂移")
+        evidence.update(root_receipt_sha256=sha256_bytes(receipt_raw), receipt_identity=receipt_identity)
+        if _unresolved_invocation_archive(receipt_path.parents[2], "daily") is not None:
+            raise ActivationError("same-root recovery 存在 unresolved invocation")
+        loaded, running, text = self._probe(job.label)
+        if loaded != job.pre_loaded or running or (loaded and self._live_script_roots(text) != {self.runtime_root}):
+            raise ActivationError("same-root recovery service running／owner 漂移")
+        if not process_group_is_quiescent(ProcessGroupIdentity(**receipt["process_group_identity"])):
+            raise ActivationError("same-root recovery 原生 PG 尚未靜止")
+        return receipt_path, receipt_raw
+
+    def _recovery_capacity_check(self, job: JobState) -> None:
+        # 在原 runtime Python 內使用原 guard policy 與既有 ManagedCache；只量測，不 spawn payload。
+        code = '''import json,os,sys
+from pathlib import Path
+root=Path(sys.argv[1]); env=json.loads(sys.argv[2]); os.environ.update(env)
+sys.path.insert(0,str(root))
+from app.storage_safety import load_policy,take_sample,evaluate_preflight
+gp,jp,_=load_policy(root/'docs/operations/top10-storage-policy.json','daily')
+sample=take_sample(root,jp); decision=evaluate_preflight(gp,jp,sample)
+if env.get('AI_CORE_CACHE_MODE')!='directory': raise RuntimeError('managed cache required')
+sys.path.insert(0,str(Path(env['AI_CORE_DIR'])/'scripts'))
+from runtime_cache_capacity_gate import ManagedCache
+cache=ManagedCache.from_env(env)
+try: managed=cache.sample()
+finally: cache.close()
+print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decision']=='PASS' else 'FAIL',
+ 'guard_stop':decision.triggered,'managed_decision':managed['decision'],
+ 'guard_sample':sample.to_dict(),'guard_reasons':list(decision.reasons),'managed_receipt':managed}))
+'''
+        env = plistlib.loads(job.old_bytes).get("EnvironmentVariables", {})
+        result = self._run([str(self.runtime_root / ".venv/bin/python"), "-B", "-c", code,
+                            str(self.runtime_root), json.dumps(env)])
+        if result.returncode or len(result.stdout.encode()) > 256 * 1024:
+            raise ActivationError("same-root recovery fresh capacity 准入失敗")
+        measured = json.loads(result.stdout)
+        if (measured.get("decision") != "PASS" or measured.get("guard_stop") is not False
+                or measured.get("managed_decision") != "PASS"):
+            raise ActivationError("same-root recovery fresh capacity／managed cache 拒絕")
+        self.recovery_evidence["fresh_admission"] = measured
+
+    def _clear_recovery_denial(self, job: JobState) -> None:
+        _, receipt_raw = self._validate_recovery(job)
+        marker = self._denial_path(self.runtime_root, "daily")
+        backup_dir = self.receipt_path.parent / f"{self.receipt_path.stem}.prestate"
+        backup = backup_dir / "daily.denial.json"
+        receipt_backup = backup_dir / "daily.root-receipt.json"
+        self.recovery_evidence.update(marker_backup=str(backup), receipt_backup=str(receipt_backup))
+        # hard-link 保留原 marker inode，先 durable 備份才武裝 clear；不覆寫既有 backup。
+        os.link(marker, backup, follow_symlinks=False)
+        with backup.open("rb") as handle:
+            os.fsync(handle.fileno())
+        self._fsync_parent_directory(backup)
+        with receipt_backup.open("xb") as handle:
+            handle.write(receipt_raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._fsync_parent_directory(receipt_backup)
+        # 備份內容與目錄項都落盤後才可移走正式 marker；父項同步失敗即停止。
+        self._fsync_parent_directory(backup_dir)
+        if sha256_file(backup) != job.old_denial_sha256 or sha256_file(receipt_backup) != sha256_bytes(receipt_raw):
+            raise ActivationError("same-root recovery durable backup 驗證失敗")
+        self._recovery_capacity_check(job)
+        self.fault_hook("before_denial_clear", job.guard_name)
+        self._validate_recovery(job)
+        self._safe_point("before_same_root_denial_clear")
+        captured = backup_dir / "daily.cleared-denial.json"
+        if os.path.lexists(captured):
+            raise ActivationError("same-root recovery capture collision")
+        self.recovery_evidence["captured_marker"] = str(captured)
+        self._recovery_clear_armed = True
+        # 先原子接管名稱，再驗移入物；絕不以 check→unlink 刪到窄窗內的新 denial。
+        os.rename(marker, captured)
+        self._fsync_parent_directory(marker)
+        self._fsync_parent_directory(captured)
+        info = captured.lstat()
+        if (not stat.S_ISREG(info.st_mode)
+                or (info.st_dev, info.st_ino) != self.recovery_evidence["marker_identity"]
+                or sha256_file(captured) != job.old_denial_sha256):
+            raise ActivationError("same-root recovery captured 新 denial，保留並停止")
+        job.denial_cleared = True
+        self._event("denial_explicitly_cleared_for_activation", job=job.guard_name)
+        self.fault_hook("after_denial_clear", job.guard_name)
+
+    def _restore_recovery_denial(self, job: JobState) -> bool:
+        if not self._recovery_clear_armed:
+            return True
+        marker = self._denial_path(self.runtime_root, "daily")
+        backup = Path(self.recovery_evidence["marker_backup"])
+        self._recovery_path(marker)
+        captured = Path(self.recovery_evidence["captured_marker"])
+        if os.path.lexists(captured):
+            info = captured.lstat()
+            if (not stat.S_ISREG(info.st_mode)
+                    or (info.st_dev, info.st_ino) != self.recovery_evidence["marker_identity"]
+                    or sha256_file(captured) != job.old_denial_sha256):
+                # rename 窄窗接到新證據時只作 no-replace 回放；競爭者再寫入也兩份都保留。
+                try:
+                    os.link(captured, marker, follow_symlinks=False)
+                    self._fsync_parent_directory(marker)
+                except FileExistsError:
+                    pass
+                self.new_denial_preserved.append({"job": "daily", "path": str(captured),
+                    "sha256": sha256_file(captured) if stat.S_ISREG(info.st_mode) else "UNKNOWN"})
+                return False
+        if os.path.lexists(marker):
+            raw, identity = self._read_recovery_file(marker)
+            if identity == self.recovery_evidence["marker_identity"] and sha256_bytes(raw) == job.old_denial_sha256:
+                return True
+            self.new_denial_preserved.append({"job": "daily", "path": str(marker), "sha256": sha256_bytes(raw)})
+            return False
+        info = backup.lstat()
+        if (not stat.S_ISREG(info.st_mode)
+                or (info.st_dev, info.st_ino) != self.recovery_evidence["marker_identity"]
+                or sha256_file(backup) != job.old_denial_sha256):
+            raise ActivationError("same-root recovery backup 漂移，保持停止")
+        try:
+            os.link(backup, marker, follow_symlinks=False)
+        except FileExistsError:
+            # concurrent writer 已放入新 marker；有界停止，不覆蓋，也不重試搶回名稱。
+            raw, _ = self._read_recovery_file(marker)
+            self.new_denial_preserved.append({"job": "daily", "path": str(marker), "sha256": sha256_bytes(raw)})
+            return False
+        self._fsync_parent_directory(marker)
+        return True
 
     def _release_denial_lock(self, job: JobState) -> None:
         handle = self._denial_lock_handles.get(job.guard_name)
@@ -1318,6 +1553,9 @@ class ActivationTransaction:
     def _mirror_and_clear_denials(self) -> None:
         for job in self.jobs:
             self._safe_point(f"before_denial_mirror:{job.guard_name}")
+            if self.allow_same_root_daily_denial_recovery:
+                self._clear_recovery_denial(job)
+                continue
             old_marker = self._denial_path(job.old_root, job.old_storage_identity)
             if not old_marker.is_file():
                 continue
@@ -1472,12 +1710,12 @@ class ActivationTransaction:
                     )
             old_marker = self._denial_path(job.old_root, job.old_storage_identity)
             current_old_hash = sha256_file(old_marker) if old_marker.is_file() else None
-            if current_old_hash != job.old_denial_sha256:
+            if current_old_hash != (None if self.allow_same_root_daily_denial_recovery else job.old_denial_sha256):
                 raise ActivationError(f"old denial evidence changed during activation: {job.guard_name}")
             new_marker = self._denial_path(
                 self.runtime_root, job.new_storage_identity
             )
-            if new_marker.exists():
+            if new_marker.exists() or (self.allow_same_root_daily_denial_recovery and os.path.lexists(new_marker)):
                 raise ActivationError(
                     f"accepted runtime 在 activation 期間出現新 denial: {job.guard_name}"
                 )
@@ -1501,6 +1739,16 @@ class ActivationTransaction:
                     job.bootstrapped = False
             else:
                 job.bootstrapped = False
+
+        if self.allow_same_root_daily_denial_recovery:
+            try:
+                if not self._restore_recovery_denial(job):
+                    raise ActivationError("new daily denial preserved；保持停止，不覆蓋新證據")
+            except Exception:
+                loaded_now, _, _ = self._probe(job.label)
+                if loaded_now:
+                    self._run([self.launchctl_bin, "bootout", self.domain, str(job.installed_path)])
+                raise
 
         if job.replaced:
             try:
@@ -1596,6 +1844,13 @@ class ActivationTransaction:
             current_old_hash = sha256_file(old_marker) if old_marker.is_file() else None
             if current_old_hash != job.old_denial_sha256:
                 mismatches.append(f"old-denial:{job.guard_name}")
+            if self.allow_same_root_daily_denial_recovery and self._recovery_clear_armed:
+                try:
+                    _, identity = self._read_recovery_file(old_marker)
+                    if identity != self.recovery_evidence["marker_identity"]:
+                        mismatches.append("old-denial-inode:daily")
+                except (OSError, ValueError, ActivationError):
+                    mismatches.append("old-denial-unverifiable:daily")
 
             new_marker = self._denial_path(
                 self.runtime_root, job.new_storage_identity
@@ -1657,12 +1912,17 @@ class ActivationTransaction:
     def _receipt_payload(self) -> dict[str, object]:
         return {
             "schema_version": SCHEMA_VERSION,
-            "status": self.status,
+            # recovery 在 receipt rename 後仍可能因 fsync 失敗而補償；one-seal 不留假成功。
+            "status": ("RECOVERY_ATTEMPTED_NOT_ACCEPTED"
+                       if self.allow_same_root_daily_denial_recovery
+                       and self.status == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING" else self.status),
             "failure": self.failure,
             "source_root": str(self.source_root),
             "runtime_root": str(self.runtime_root),
             "accepted_commit": self.accepted_commit,
             "canonical_commit": self.canonical_commit,
+            **({"same_root_recovery": self.recovery_evidence}
+               if self.allow_same_root_daily_denial_recovery else {}),
             **({"source_transition": {
                 "previous_commit": self.previous_commit,
                 "previous_fingerprint": self.source_fingerprint,
@@ -1816,7 +2076,7 @@ class ActivationTransaction:
                 self.status = "ROLLING_BACK"
             self.failure = f"{type(exc).__name__}: {exc}"
             if (isinstance(exc, ReceiptDurabilityError) and self._receipt_renamed
-                    and self.previous_commit is None):
+                    and self.previous_commit is None and not self.allow_same_root_daily_denial_recovery):
                 # rename 已可見但 durability 未確認；one-seal 下不得 rollback 成
                 # success receipt／舊拓撲。CLI 維持 NO-GO，拓撲保持與 receipt 一致。
                 self.status = "ACTIVATED_RECEIPT_DURABILITY_UNCONFIRMED_NO_GO"
@@ -1907,6 +2167,8 @@ def parse_args() -> argparse.Namespace:
         help="明確允許已指定且經 print-disabled 證明為 enabled 的 unloaded target 由 transaction bootstrap。",
     )
     parser.add_argument("--activate", action="store_true")
+    parser.add_argument("--allow-same-root-daily-denial-recovery", action="store_true",
+                        help="明示只恢復同 root daily 已知 managed-cache denial；不切換 source、不 kickstart。")
     return parser.parse_args()
 
 
@@ -1922,6 +2184,7 @@ def main() -> int:
             runtime_root=args.runtime_root,
             accepted_commit=args.accepted_commit,
             previous_commit=getattr(args, "previous_commit", None),
+            allow_same_root_daily_denial_recovery=getattr(args, "allow_same_root_daily_denial_recovery", False),
             environment_root=getattr(args, "environment_root", None),
             launch_agents_dir=args.launch_agents_dir,
             expected_old_root=args.expected_old_root,

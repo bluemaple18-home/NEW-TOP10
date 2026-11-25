@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="record top10 daily harness status events")
     parser.add_argument("--run-date", default=None)
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--min-started-at-epoch", type=float, required=True)
+    parser.add_argument("--runner-exit-code", type=int, required=True)
     parser.add_argument("--status", default=AUTOMATION_STATUS_PATH, type=Path)
     parser.add_argument("--artifacts-dir", default=ARTIFACTS_DIR, type=Path)
     parser.add_argument("--manifest", default=DEFAULT_MANIFEST_PATH, type=Path)
@@ -42,7 +45,11 @@ def main() -> int:
     artifacts_dir = resolve_path(args.artifacts_dir)
     manifest_path = resolve_path(args.manifest)
     status_path = resolve_path(args.status)
-    status = read_json(status_path)
+    try:
+        status = read_json(status_path)
+    except (OSError, ValueError) as exc:
+        # runner 被中止時可能根本未落盤；仍須留下當次失敗事件。
+        status = {"errors": [f"automation status unreadable: {type(exc).__name__}"]}
     run_date = args.run_date or str(status.get("run_date") or datetime.now().date().isoformat())
     run_id = args.run_id or f"daily-{run_date}"
 
@@ -52,6 +59,8 @@ def main() -> int:
         artifacts_dir=artifacts_dir,
         run_date=run_date,
         run_id=run_id,
+        min_started_at_epoch=args.min_started_at_epoch,
+        runner_exit_code=args.runner_exit_code,
     )
     with rollup_lock(artifacts_dir, run_date, run_id):
         for event in events:
@@ -62,8 +71,9 @@ def main() -> int:
             rollup = build_rollup(artifacts_dir, run_date, run_id, manifest)
             write_rollup(artifacts_dir, run_date, run_id, rollup)
 
-    print(json.dumps({"status": "ok", "run_id": run_id, "event_count": len(events)}, ensure_ascii=False))
-    return 0
+    failed = events[0]["status"] == "failed"
+    print(json.dumps({"status": "failed" if failed else "ok", "run_id": run_id, "event_count": len(events)}, ensure_ascii=False))
+    return 1 if failed else 0
 
 
 def resolve_path(path: Path) -> Path:
@@ -71,11 +81,9 @@ def resolve_path(path: Path) -> Path:
 
 
 def read_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise SystemExit(f"automation status not found: {safe_ref(path, ARTIFACTS_DIR)}")
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise SystemExit(f"automation status must be object: {safe_ref(path, ARTIFACTS_DIR)}")
+        raise ValueError("automation status must be object")
     return payload
 
 
@@ -86,7 +94,25 @@ def build_daily_events(
     artifacts_dir: Path,
     run_date: str,
     run_id: str,
+    min_started_at_epoch: float | None = None,
+    runner_exit_code: int = 0,
 ) -> list[dict[str, Any]]:
+    observed_identity = {key: status.get(key) for key in ("mode", "run_date", "started_at")}
+    now = datetime.now(timezone.utc)
+    rejection = status_rejection_reason(status, run_date, min_started_at_epoch, now.timestamp())
+    failure = rejection
+    if runner_exit_code != 0:
+        failure = f"daily runner failed: exit_code={runner_exit_code}" + (f"; {rejection}" if rejection else "")
+    if failure:
+        # 不可把舊 steps、metadata 或成功摘要投影到失敗 invocation。
+        errors = [failure]
+        if isinstance(status.get("errors"), list):
+            errors.extend(str(error) for error in status["errors"] if error)
+        fallback_start = now.isoformat()
+        if (min_started_at_epoch is not None and math.isfinite(min_started_at_epoch)
+                and 0 <= min_started_at_epoch <= now.timestamp()):
+            fallback_start = datetime.fromtimestamp(min_started_at_epoch, timezone.utc).isoformat()
+        status = {"status": "FAILED", "started_at": fallback_start, "finished_at": now.isoformat(), "errors": errors}
     started_at = str(status.get("started_at") or utc_now())
     finished_at = str(status.get("finished_at") or utc_now())
     steps = status.get("steps") if isinstance(status.get("steps"), list) else []
@@ -95,7 +121,7 @@ def build_daily_events(
     automation_status = str(status.get("status") or "FAILED").upper()
     summary_path = artifacts_dir / f"daily_run_summary_{run_date}.json"
     base_artifacts = [status_path]
-    if summary_path.exists():
+    if not failure and summary_path.exists():
         base_artifacts.append(summary_path)
 
     events = [
@@ -147,7 +173,36 @@ def build_daily_events(
         outcome_event(step_map, metadata, artifacts_dir, run_date, run_id, started_at, finished_at),
         ops_event(status, base_artifacts, artifacts_dir, run_date, run_id, started_at, finished_at),
     ]
+    events[0]["metrics"].update({
+        "input_status_accepted": rejection is None,
+        "input_status_identity": observed_identity,
+        "min_started_at_epoch": min_started_at_epoch,
+        "runner_exit_code": runner_exit_code,
+        "input_rejection_reason": rejection,
+    })
     return events
+
+
+def status_rejection_reason(
+    status: dict[str, Any], run_date: str, min_started_at_epoch: float | None, finished_epoch: float,
+) -> str | None:
+    """既有 status 無 invocation ID；以單寫鎖內的日期、模式與開始時間綁定當次。"""
+    if status.get("run_date") != run_date:
+        return "automation status run_date does not match requested run_date"
+    if status.get("mode") != "daily":
+        return "automation status mode is not daily"
+    if (min_started_at_epoch is None or not math.isfinite(min_started_at_epoch)
+            or not 0 <= min_started_at_epoch <= finished_epoch):
+        return "missing or invalid invocation start boundary"
+    try:
+        started = datetime.fromisoformat(str(status.get("started_at")).replace("Z", "+00:00"))
+        if started.tzinfo is None:
+            return "automation status started_at must include timezone"
+        if not min_started_at_epoch <= started.timestamp() <= finished_epoch:
+            return "automation status started_at is outside current invocation"
+    except (ValueError, OverflowError, OSError):
+        return "automation status started_at is invalid"
+    return None
 
 
 def harness_event(

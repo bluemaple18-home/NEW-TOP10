@@ -19,6 +19,49 @@ SECRET = "DO_NOT_PERSIST_path_argv_env_message_sampling_714a"
 REASON = "EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED"
 
 
+def entry_disappearances():
+    import hashlib
+    path = "tmp/owned-race-file"
+    return {"count": 1, "events": [{"relative_path": path,
+        "path_sha256": hashlib.sha256(path.encode()).hexdigest(), "path_truncated": False,
+        "phase": "entry_stat", "errno": 2, "entry_kind": "regular", "observer_pid": 123,
+        "writer_identity": "UNKNOWN", "writer_pid": None, "writer_evidence": "NO_OPERATION_EVENT"}]}
+
+
+@pytest.mark.parametrize("case", ["valid", "absolute", "escape", "writer", "extra", "digest", "oversize"])
+def test_entry_disappearance_boundary_does_not_invent_writer_or_leak_arbitrary_fields(case):
+    value = entry_disappearances()
+    event = value["events"][0]
+    if case == "absolute": event["relative_path"] = "/private/secret"
+    elif case == "escape": event["relative_path"] = "../secret"
+    elif case == "writer": event["writer_pid"] = event["observer_pid"]
+    elif case == "extra": event[SECRET] = SECRET
+    elif case == "digest": event["path_sha256"] = "0" * 64
+    elif case == "oversize": value["events"] *= 9; value["count"] = 9
+    clean = guard._sanitize_entry_disappearances(value)
+    assert (clean == value and clean is not value) if case == "valid" else clean is None
+
+
+def test_trusted_core_entry_disappearance_reaches_denial_receipt(tmp_path, monkeypatch):
+    core = core_module("runtime_cache_capacity_gate")
+    error = core.ManagedCacheError(SECRET)
+    error.entry_disappearances = entry_disappearances()
+    def fail(): raise error
+    cache = ExternalCache.__new__(ExternalCache)
+    cache.directory_mode = True
+    cache._managed = SimpleNamespace(sample=fail)
+    def sampler(_): return cache.sample()
+    monkeypatch.delenv("TOP10_EXTERNAL_CACHE_ROOT", raising=False)
+    policy = Path(guard.__file__).resolve().parents[1] / "docs/operations/top10-storage-policy.json"
+    gp, jp, rules = guard.load_policy(policy, "reference")
+    assert guard.run_guarded_job(tmp_path, gp, jp, rules, ["/usr/bin/false"], sampler=sampler) == 70
+    receipt = json.loads((tmp_path / "logs/storage_safety/reference_latest.json").read_text())
+    denial = json.loads((tmp_path / "logs/storage_safety/restart_denied/reference.json").read_text())
+    assert receipt["internal_error"]["entry_disappearances"] == error.entry_disappearances
+    assert SECRET not in json.dumps(receipt["internal_error"])
+    assert receipt["reasons"] == [REASON] and denial["root_receipt"] == receipt
+
+
 def observation():
     return {"schema_version": "managed-cache-sampling-observation.v1", "clock": "monotonic_ns",
         "resource_scope": "RUSAGE_SELF", "children": "excluded",

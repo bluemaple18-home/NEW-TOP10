@@ -255,6 +255,41 @@ def _sanitize_sampling_observation(value: Any) -> dict[str, Any] | None:
             "rusage": {"status": status, **{key: usage[key] for key in counters}}}
 
 
+def _sanitize_entry_disappearances(value: Any) -> dict[str, Any] | None:
+    """只接收有界相對檔名；writer 未知不得以 observer 冒充。"""
+    if (type(value) is not dict or set(value) != {"count", "events"}
+            or type(value["count"]) is not int or not 1 <= value["count"] < 2**63
+            or type(value["events"]) is not list
+            or not 1 <= len(value["events"]) <= min(8, value["count"])):
+        return None
+    keys = {"relative_path", "path_sha256", "path_truncated", "phase", "errno", "entry_kind",
+            "observer_pid", "writer_identity", "writer_pid", "writer_evidence"}
+    for event in value["events"]:
+        if type(event) is not dict or set(event) != keys:
+            return None
+        path, digest = event["relative_path"], event["path_sha256"]
+        if (type(path) is not str or path.startswith("/") or ".." in path.split("/")
+                or type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or type(event["path_truncated"]) is not bool
+                or (not path and not event["path_truncated"])
+                or type(event["observer_pid"]) is not int or not 0 < event["observer_pid"] < 2**31
+                or type(event["errno"]) is not int or event["errno"] != 2
+                or event["phase"] != "entry_stat" or event["entry_kind"] != "regular"
+                or event["writer_identity"] != "UNKNOWN" or event["writer_pid"] is not None
+                or event["writer_evidence"] != "NO_OPERATION_EVENT"):
+            return None
+        try:
+            raw = path.encode("utf-8")
+        except UnicodeError:
+            return None
+        if len(raw) > 256 or (not event["path_truncated"] and hashlib.sha256(raw).hexdigest() != digest):
+            return None
+    raw_json = json.dumps(value, ensure_ascii=True, indent=2)
+    if len(raw_json.encode()) > 8192:
+        return None
+    return json.loads(raw_json)
+
+
 def _sanitize_sampling_attempts(value: Any) -> dict[str, Any] | None:
     """固定兩次上限與十／五秒政策；不接受 message、路徑或任意延伸欄位。"""
     if type(value) is not dict or len(value) != 4 or set(value) != {
@@ -3594,6 +3629,13 @@ def run_guarded_job(
                             attempts = _sanitize_sampling_attempts(vars(cause).get("sampling_attempts"))
                             if attempts is not None:
                                 internal_error["sampling_attempts"] = attempts
+                        except Exception:
+                            pass
+                    if type(cause) in managed_error_types and "entry_disappearances" not in internal_error:
+                        try:
+                            vanished = _sanitize_entry_disappearances(vars(cause).get("entry_disappearances"))
+                            if vanished is not None:
+                                internal_error["entry_disappearances"] = vanished
                         except Exception:
                             pass
                     current_cause = cause
