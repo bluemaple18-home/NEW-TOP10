@@ -7,9 +7,11 @@ import json
 import os
 import re
 import tempfile
+import time
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Mapping
 
 import requests
@@ -71,6 +73,15 @@ _INTEGER_PATTERN = re.compile(r"^[+-]?\d+$")
 
 class T86SnapshotContractError(ValueError):
     """T86 response 或 normalized snapshot 違反 closed contract。"""
+
+
+class T86AcquisitionError(RuntimeError):
+    """T86 來源取得失敗，僅回報日期與無敏感資訊的分類。"""
+
+    def __init__(self, trade_date: str, category: str):
+        self.category = category
+        self.trade_date = trade_date
+        super().__init__(f"T86 acquisition failed date={trade_date} category={category}")
 
 
 def build_t86_snapshot(
@@ -187,24 +198,83 @@ def fetch_t86_snapshot(
     """每次呼叫只送出一個 GET，不內建 retry loop。"""
 
     normalized_date = _validate_trade_date(trade_date)
-    response = http_get(
-        ENDPOINT,
-        params={
-            "date": normalized_date.replace("-", ""),
-            "selectType": SELECT_TYPE,
-            "response": "json",
-        },
-        headers=REQUEST_HEADERS,
-        timeout=timeout,
-    )
-    response.raise_for_status()
-    payload = response.json()
+    try:
+        response = http_get(
+            ENDPOINT,
+            params={
+                "date": normalized_date.replace("-", ""),
+                "selectType": SELECT_TYPE,
+                "response": "json",
+            },
+            headers=REQUEST_HEADERS,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except requests.exceptions.SSLError:
+        raise T86AcquisitionError(normalized_date, "tls") from None
+    except requests.exceptions.Timeout:
+        raise T86AcquisitionError(normalized_date, "timeout") from None
+    except requests.exceptions.ConnectionError:
+        raise T86AcquisitionError(normalized_date, "connection") from None
+    except requests.exceptions.HTTPError as error:
+        status = getattr(error.response, "status_code", None)
+        category = "http_429" if status == 429 else "http_5xx" if isinstance(status, int) and 500 <= status < 600 else "http_other"
+        raise T86AcquisitionError(normalized_date, category) from None
+    except (requests.exceptions.JSONDecodeError, json.JSONDecodeError):
+        raise T86AcquisitionError(normalized_date, "invalid_json") from None
     observed_at = retrieved_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    return build_t86_snapshot(
-        payload,
-        requested_trade_date=normalized_date,
-        retrieved_at=observed_at,
-    )
+    try:
+        return build_t86_snapshot(
+            payload,
+            requested_trade_date=normalized_date,
+            retrieved_at=observed_at,
+        )
+    except T86SnapshotContractError:
+        raise T86SnapshotContractError(
+            f"T86 acquisition failed date={normalized_date} category=contract"
+        ) from None
+
+
+def recover_t86_snapshot(trade_date: str, cache_dir: Path, *, fetch=None, sleep=time.sleep, today=None):
+    """復用既有官方歷史檔；未存檔時最多兩次取得，壞資料與 TLS 錯誤立即停止。"""
+    day = _validate_trade_date(trade_date)
+    current_day = today or datetime.now(ZoneInfo("Asia/Taipei")).date().isoformat()
+    if day > current_day:
+        raise T86SnapshotContractError("T86 不得擷取未來日期")
+    directory = Path(cache_dir)
+    path = directory / f"twse_t86_{day}.json"
+    if (not path.is_absolute() or ".." in path.parts
+            or any(p.is_symlink() for p in (path, *path.parents))):
+        raise T86SnapshotContractError("T86 歷史快照路徑不安全")
+    if path.exists() and not path.is_file():
+        raise T86SnapshotContractError("T86 歷史快照不是一般檔案")
+    if day < current_day and path.exists():
+        if path.stat().st_size > 2 * 1024 * 1024:
+            raise T86SnapshotContractError("T86 歷史快照超過 2 MiB 上限")
+        content = path.read_bytes()
+        snapshot = load_t86_snapshot(path)
+        if snapshot != json.loads(content) or snapshot["trade_date"] != day:
+            raise T86SnapshotContractError("T86 歷史快照日期不符或載入期間變更")
+        return snapshot
+    fetch = fetch or fetch_t86_snapshot
+    for attempt in range(2):
+        try:
+            snapshot = fetch(day)
+            break
+        except T86AcquisitionError as exc:
+            if attempt or exc.category not in {"timeout", "connection", "http_429", "http_5xx"}:
+                raise
+            sleep(1)
+    # 僅保存完整通過來源、日期、單位、算術與 hash 檢查的歷史快照。
+    _validate_snapshot(snapshot)
+    if snapshot["trade_date"] != day:
+        raise T86SnapshotContractError("T86 取得日期不符")
+    if day < current_day:
+        if len(json.dumps(snapshot, ensure_ascii=False, indent=2, allow_nan=False).encode()) + 1 > 2 * 1024 * 1024:
+            raise T86SnapshotContractError("T86 歷史快照超過 2 MiB 上限")
+        write_t86_snapshot(snapshot, path)
+    return snapshot
 
 
 def write_t86_snapshot(snapshot: Mapping[str, Any], path: Path) -> Path:

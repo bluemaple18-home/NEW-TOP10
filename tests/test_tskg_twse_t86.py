@@ -48,7 +48,7 @@ def payload() -> dict[str, Any]:
         "date": "20260717",
         "title": "115年07月17日 三大法人買賣超日報",
         "hints": "單位：股",
-        "fields": FIELDS,
+        "fields": FIELDS.copy(),
         "data": [
             [
                 "00632R", "元大台灣50反1   ", "4,057,000", "3,577,000", "480,000",

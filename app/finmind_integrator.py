@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
+import os
 import re
+from pathlib import Path
 
 import pandas as pd
 import requests
@@ -48,7 +52,7 @@ def preflight_finmind_quota(token: str | None, planned_data_fetch_count: int) ->
         if response.status_code == 402:
             raise FinMindQuotaError("FINMIND_QUOTA_EXHAUSTED")
         if response.status_code != 200:
-            raise FinMindQuotaError("FINMIND_QUOTA_PRECHECK_UNAVAILABLE")
+            raise FinMindQuotaError("FINMIND_QUOTA_PRECHECK_UNAVAILABLE", {"http_status": response.status_code})
         payload = response.json()
     except requests.RequestException as exc:
         raise FinMindQuotaError("FINMIND_QUOTA_PRECHECK_UNAVAILABLE") from exc
@@ -106,6 +110,7 @@ class FinMindIntegrator:
         self.official_fallbacks: list[dict[str, object]] = []
         self.fetch_coverage: dict[str, dict[str, int]] = {}
         self._failed_stock_ids: set[str] = set()
+        self.official_cache_dir: Path | None = None
 
     def coverage_stats(self) -> dict[str, object]:
         """回報本輪各資料集的預期、實得與失敗檔數。"""
@@ -243,14 +248,36 @@ class FinMindIntegrator:
 
     def _official_twse_fallback(self, missing: pd.DataFrame) -> pd.DataFrame:
         """只對可證實的上市缺口查官方 T86；無法證實即拒絕。"""
-        from app.tskg.twse_t86 import fetch_t86_snapshot
+        from app.tskg.twse_t86 import fetch_t86_snapshot, load_t86_snapshot, recover_t86_snapshot
 
         if len(missing) > 20 or missing["market"].str.upper().ne("TWSE").any():
             raise InstitutionalDataError(f"法人來源缺 {len(missing)} 筆；無法在受限官方補回範圍內驗證")
+        snapshot = None
+        location = os.environ.get("TOP10_T86_SNAPSHOT_PATH", "")
+        digest = os.environ.get("TOP10_T86_SNAPSHOT_SHA256", "")
+        if bool(location) != bool(digest):
+            raise InstitutionalDataError("T86 快照路徑與 SHA256 必須同時指定")
+        if location:
+            path = Path(location)
+            if (not path.is_absolute() or ".." in path.parts
+                    or any(p.is_symlink() for p in (path, *path.parents))
+                    or not path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise InstitutionalDataError("T86 快照路徑或 SHA256 無效")
+            content = path.read_bytes()
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise InstitutionalDataError("T86 快照 SHA256 不符")
+            snapshot = load_t86_snapshot(path)
+            if snapshot != json.loads(content):
+                raise InstitutionalDataError("T86 快照載入期間變更")
         rows = []
         for date, group in missing.groupby("date"):
             day = date.date().isoformat()
-            official = fetch_t86_snapshot(day)
+            if snapshot is not None and snapshot["trade_date"] == day:
+                official = snapshot
+            elif self.official_cache_dir is not None:
+                official = recover_t86_snapshot(day, self.official_cache_dir)
+            else:
+                official = fetch_t86_snapshot(day)
             index = {r["stock_id"]: r for r in official["records"]}
             for sid in group["stock_id"]:
                 if sid not in index:
