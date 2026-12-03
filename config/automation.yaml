@@ -14,7 +14,7 @@ execution:
 # ========================================
 daily:
   enabled: true
-  run_time: "17:30"          # 每日收盤後執行時間；週末由 daily gate 跳過
+  run_time: "20:05"          # 每日收盤後執行時間；週末由 daily gate 跳過
   pipeline_lookback_days: 420 # daily ETL 預設 rolling window；保留 250 日指標所需歷史，避免每天三年全量回補
   weekend_enabled: false      # 週末是否執行 (false = 僅工作日)
   max_data_lag_days: 7         # features/events/universe 最新交易日允許落後幾個日曆日
