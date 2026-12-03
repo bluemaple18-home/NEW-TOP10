@@ -2,6 +2,8 @@
 
 ## 狀態與驗收
 
+- 2026-11-26 更新：已接受 [CC 直接 diff 審查裁決](2026-11-25_CC-REVIEW-VERDICT-GUARD-CHANGES.md)，**PASS（有條件），無 P0／P1**。受審版本為 ai-core `62943892dfef23d66c5e9cde5bc2cd4523cdb4c1`、TOP10 `54912217bd4c61ac38b0629327d58a7abcc72236`；本次唯讀核對六個受審程式檔均與實際共用工具／正式 runtime 一致，runtime HEAD 相符且乾淨。
+- 本裁決完成該版本的 CC 顧問審查；舊 runner 四邊界續審計畫由本裁決取代，不再重跑。CC 只讀 diff，未讀整檔、未跑測試或 runtime；不將此結果寫成 runner 通過或嚴格盲審完成。
 - 任務：承接 `2026-11-25_OWNER-DECISION-UNBLOCK-AND-FIX-GUARD.md` 的 §A／§B。
 - 狀態：**§A 報牌實收 PASS、§B2 已部署並驗本次狀態；§B1 根修補已交付，但實際 writer 歸因仍未完成。整條流程不標結案。**
 - 驗收：今天 daily 真實完成且有當日 Discord `CONFIRMED`；再碰 guard stop 就停，沒有第二次補跑。
@@ -69,7 +71,9 @@
 
 本次 daily 已完成實收驗收，不再補跑或重送。B1 實際 writer attribution 與今日 review／研究 6 節點留待原範圍裁決，不自行擴成新 packet 的外部送出。已查共用 cache gate、native cache router 與 host sensor：既有 APFS attribution 是容量差值，不是刪除者事件；不拿它冒充 writer，也不在本輪加 OS watcher 或服務。其他未提交差異及回復材料保留，無人 review 維持禁用。
 
-## Owner 詢問 CC review 後的實況
+## Owner 詢問 CC review 後的實況（歷史）
+
+以下保留當時失敗紀錄；最新審查狀態以文首及文末的 CC 直接裁決為準。
 
 - **CC 審查未完成：`NOT_REVIEWED_TIMEOUT`，沒有有效 verdict／findings，不能標 GO。** 前面的兩名獨立審查都是 Codex 子代理，不是 CC。
 - 已查既有 `claude_review_runner.py`，原生 binary／auth preflight PASS：Claude Code 2.1.332、first-party Claude.ai Pro；沒有保存帳號或 credential。
@@ -81,7 +85,7 @@
 - 已將全部必要 ignored 審查資料匯出至 `<evidence-root>/cc-review-20261125/`。native archive 回 `The task's primary checkout cannot be removed`；原始 TOP10 checkout 也不適用 linked-worktree attach。臨時外接 worktree 暫留，未用 raw Git／刪目錄繞過平台保護；無存活審查程序。路徑為 `/Volumes/VibeCode/Development/Codex-Worktrees/top10-guard-cc-review/ai-core`。
 - 本次沒有重跑 daily、重送 GPT／Gemini、部署新程式或 push。CC failure 回執為 `cc-review-20261125/runner-failure.json`，界線與保存 hash 為同目錄 `status.json`。
 
-## 後續小包排障與最新 CC 狀態
+## 後續小包排障與額度阻擋（歷史）
 
 - **最新：小包原入口已驗通，CC 程式審查僅部分完成；其餘被 provider 五小時額度阻擋。** 不再將舊的 `NOT_REVIEWED_TIMEOUT` 當作全部最新狀態。
 - 用原 `pty_command`／`run_process_group`，將舊 354,803-byte 包送給本機 stdin reader，約 0.028 秒返回，byte/hash 完全一致；這一步未呼叫模型。只能排除該檔案傳入接縫卡住，不能證明 Claude 已收到舊大包。
@@ -94,4 +98,13 @@
 - provider 的 `resetsAt=1795632600` 對應 **2026-11-26 02:50（台北）**；其餘 cache／empty recover／daily recovery 三輪未啟動。沒有換帳號、API、模型或啟用超額費用繞過，沒有排自動重試。
 - **原 355KB 逾時根因仍 UNKNOWN**：目前只證明原入口對小包有效，以及最新 Read 嘗試被額度拒絕；不能把後來的 quota 或「卡太大」倒推為原逾時的已證根因。
 - 證據：`cc-small-packet-diagnosis-20261125/status.json`、`cc-readonly-results-20261125/b2-binding-read/report.json`／`trace.jsonl`、`cc-readonly-authorization.json`。有效小包與錯誤小包均有分開保全，不用 probe 或未採用的回覆填滿審查欄位。
-- 接續時沿既有授權先核對 quota、snapshot hash 與未完成邊界；授權範圍未變則不重問 Read，不重做已接受的 B2 輸入拒絕 review。完整四個邊界與嚴格盲審程序仍不得宣稱完成。正式程式、runtime、daily 與排程未變。
+- 當時的接續計畫是沿既有授權核對 quota、snapshot hash 與未完成邊界；此計畫現已由下列 CC 直接裁決取代，不再執行。原四個 Read 邊界與嚴格盲審程序仍不得宣稱完成。
+
+## 2026-11-26 CC 直接裁決收錄與未完成項
+
+- 裁決原件保持不變，SHA-256：`50cd695023530d6dc1fff86a34a795eac4e46cf4fc1b024b08ea9dbee065d3f4`。審查者為 CC 本體，非 runner、非子代理；接受其限定範圍的顧問意見，既有測試／部署／Discord 實收證據另列，不互相替代。
+- P2 writer 歸因仍為 `UNKNOWN`，歸入 ai-core 外接碟／共享快取既有調查；本卡保留追蹤，不冒稱已定位刪檔程序，也不另建 watcher 或服務。
+- P2 鎖釋放未確認時回 code 2、P3 未知檔案類型／目錄 churn 保守拒絕，接受為 fail-safe 殘留；本次無程式碼修改。
+- 新版本自然平日 17:30 排程回執仍待驗。11/25 的手動補跑與 Discord 實收，不能作自然週期穩定的證明；本次未觸發補跑。
+- 11/25 review／研究的六個待驗節點仍保留，尚無該日研究組新接收證據；未重送 GPT／Gemini，無人 review 維持禁用。整條流程仍不標結案。
+- `<evidence-root>/progress.json` 與 `cc-read-review-resume.json` 更新為已接受直接裁決／舊計畫被取代；歷史 timeout、quota、錯誤小包及程序偏離證據全部保留。

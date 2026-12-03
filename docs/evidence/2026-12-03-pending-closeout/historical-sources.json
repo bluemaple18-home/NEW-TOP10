@@ -1,0 +1,12 @@
+[
+  {
+    "original": "tests/test_fog_meter_recovery_entry.py",
+    "preserved": "docs/evidence/2026-12-03-pending-closeout/historical-fog-meter-recovery-entry.py",
+    "sha256": "c26b8d6ca73e0866515763dc4222b7f32daaeeaa24c9a96b59a8dec4d75679d2"
+  },
+  {
+    "original": "tests/test_fog_reclaim_candidate.py",
+    "preserved": "docs/evidence/2026-12-03-pending-closeout/historical-fog-reclaim-candidate.py",
+    "sha256": "547a4625889a55cc7aca5de80f884a05b13380742612296db2282cfa9c19ffe5"
+  }
+]

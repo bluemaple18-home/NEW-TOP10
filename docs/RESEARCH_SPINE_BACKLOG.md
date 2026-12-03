@@ -1,6 +1,6 @@
 # NEW-TOP10 Research Spine Backlog
 
-更新：2026-09-08
+更新：2026-11-25（本次僅補 §18 外部方法整合評估；既有 admission 狀態不變）
 
 獨立研究與產品候選排序更新：2026-12-03，見 [§7.1](#71-獨立研究與產品候選排序)。
 
@@ -1220,3 +1220,68 @@ NO CHANGE AUTHORIZED:
 - model / ranking / backtest math
 - scheduler / publish / production
 ```
+
+---
+
+## 18. 外部研究方法與既有 backlog 整合評估（2026-11-25）
+
+### 本次評估任務卡
+
+- objective：判定 skfolio、TabICLv2、Chronos-2、Kronos 的研究方法能否沿既有入口整合，避免新增平行框架。
+- scope：既有 B0、M4／M9／M10、MODEL-EXP-01、FM0／FC1／FC2 的文件與程式入口；只更新本 backlog。
+- constraints：不安裝、下載權重、訓練、執行 replay、讀取 sealed outcome、修改程式／參數目錄或建立遠端工作卡；不改既有 admission。
+- acceptance：每個候選對應既有工作線、來源版本、實際入口、缺口、重啟條件與最小驗收；區分「入口存在」與「已能直接執行」。
+- status：`ASSESSMENT_COMPLETE / IMPLEMENTATION_NOT_ADMITTED`；decision：候選歸回既有工作線；handoff／evidence refs：以下整合表、重啟條件及固定來源。
+
+### 整合結論與依賴
+
+本次是文件整合評估，不把套件登記成新產品需求。沿用 §17 的既有施工邊界；§1 的歷史固定基線不因本次更新日期而改寫。此次本機來源基線為 `75c9720f5c36e0662501c80b405419934b5daae5`，未重新核對遠端 Issue／runtime 狀態。
+
+| 候選／方法 | 歸屬既有工作線 | 目前相關性與接點 | 裁決／重啟條件 |
+|---|---|---|---|
+| skfolio 風險平價／反波動率對照 | M9 配置 → M10 評估；與既有 `portfolio_risk_overlay` 假設對照 | 用歷史報酬估計配置權重；本機已有 `suggested_weight` reader 與同情境比較器，但尚未驗證候選權重語意相容 | `CONDITIONAL_RESEARCH / NOT_ADMITTED`；先有現行配置的風險集中缺口、可用資料與權重相容性證據，才考慮一種固定方法的小實驗 |
+| TabICLv2 表格分類／回歸 | M4 報酬預測；沿用模型研究契約 | 合成表格預訓練後以資料上下文預測，官方主要比較 TabArena／TALENT；不是交易參數搜尋器。現有 MODEL-EXP-01 只接受三類特徵／overlay 候選，並非通用模型外掛 | `DEFER_MODEL_COMPARATOR`；只有固定 LightGBM baseline 的模型缺口、樣本／欄位規模、相同 label／split 與資源預算具體化後，才另行判定最小接入範圍 |
+| Chronos-2 多變量／分位數預測 | 已有 FM0 → FC1／FC2 通用 Forecast 工作線 | 官方評估程式用 MASE／WQL；既有 Forecast contract／deterministic fixture 可作契約入口，不代表已有真模型 executor | `DEFER_EXISTING_FORECAST_LANE`；須先定義可證偽的台股 forecast 問題、checkpoint／授權、預訓練資料時界與容量；預測品質不直接作策略增益 |
+| Kronos K 線序列預測 | 同一 Forecast 工作線；若未來轉成選股訊號，再受 M4／M7 邊界約束 | 官方範例是 90 根歷史預測 10 根，再轉分數，以 Qlib Top50／每日替換5檔／最低持有5日回測；與本專案 Top10、D+1、策略矩陣語意不同 | `DEFER_EXISTING_FORECAST_LANE`；只保留模型輸出研究，不搬 Qlib／TopkDropoutStrategy／A股成本與漲跌幅規則；不與 Chronos 同時擴建 adapter |
+
+以上不是四張新增實作卡，也不替已完成的 M9／overlay 研究改寫結論。`MODEL_ROADMAP.md` 的模型分層僅用來定位；M9 雖仍標 `planned`，本機已有 `PortfolioPolicy`，不得因此從零重建配置系統。`portfolio_risk_overlay` 現行假設也不等於已允許風險平價；必須核對研究問題後，才決定是否適合沿用該入口。
+
+與既有 backlog 的先後關係：
+
+1. **B0 不重開**：本輪沒有新增 canonical dimension、research-valid full-scan／adaptive 比較或 E2／E4 新證據；仍以 [B0-P2 裁決](evidence/B0-PHASE-2-ADMISSION/01-admission-decision.md) 為準。720 是可執行宇宙大小，CLI 預設子集不是全域覆蓋；不將 model／allocator／provider 名稱乘進720。現有 Optuna 等研究來源不重複登記。
+2. **M9 優先做候選價值判斷**：只有現行配置的相關性／風險集中缺口被具體證明，且資料與權重入口通過檢查，才值得固定一種配置方法比較。這是條件式研究順序，沒有指定為新 P1 或新增 execution frontier。
+3. **M4 與 Forecast 延後**：TabICL 回既有模型工作線；Chronos／Kronos 共用既有 Forecast 工作線，不另外建立模型平台。ME-D1 的 bounded Daily Close 與 RADAR-01 的 validation replay 均不自動提供歷史多欄位資料、OOS、模型訓練或策略證據資格。
+
+Entry-Regime h20 的相依樣本／容量問題仍沿用 [R14 裁決](evidence/BC-CP2-R14-ADMISSION/01-admission-decision.md)；這是已提交的裁決，本輪未重算近期資料。CPCV／多次隨機回測只能在另外固定用途後作診斷，不能把重用日期變成新獨立樣本、代替 sealed、縮短 h20 或解除 R14。不得為接入 donor 更換研究問題或放寬統計單位。
+
+### M9 若具備重啟條件，最小整合範圍
+
+只沿既有鏈路：固定 Top10 ranking → 候選 `suggested_weight` → 既有 `run_portfolio_replay.py`／`run_backtest_strategy_matrix.py` → `compare_strategy_matrices.py`。候選是同矩陣參數下的輸入變體，不是第五個 canonical matrix 軸；baseline 與候選的來源／配置方法及版本仍須綁入既有 provenance，不能讓相同 scenario ID 被誤認為相同完整實驗身份。
+
+重啟前必須先回答三件事：現行配置究竟缺什麼、資料是否具有該問題要求的資格、輸出權重經 reader／cap／normalization 後是否仍代表原方法。不能以缺口診斷為名先執行未准入的回測。
+
+後續有界實驗的驗收與停損，現在只固定範圍，不自行授權執行：
+
+- **單一問題與控制組**：固定同一每日名單、排序、分數、日期、成本、總曝險、單檔上限及族群 cap；只改權重配置。只選一種方法，回看期及協方差設定跑前固定，不另搜尋配置方法與超參數笛卡兒積。先證明反波動率等更簡單方法不足以回答問題，再考慮引入 solver／套件；成本、時間、記憶體與停止上限仍待實驗定義，不以任意數字假裝已量測。
+- **輸入與時間**：估計風險只能用 ranking D 當時可得的歷史報酬，明示 price basis、calendar、缺值、停牌／下市及缺欄位處理。Daily Close slice 不等於已具備完整可用 OHLC 或投組研究資料；不得為缺資料默默擴充 provider／歷史回填。
+- **權重語意**：現有 `portfolio_weights()` 把非正的 `suggested_weight` 回退成等權，並再套單檔 cap／總曝險縮放；因此零權重不是已支援的「不持有」。需驗零／負值、非有限值、缺值、重複股票、cash、cap 後權重與實際曝險；不能靠刪除股票、塞微小正值或增加槓桿繞過。若需修 reader／contract，先列具體缺口並另行裁定，不在本次文件更新中修程式。
+- **可比較性**：若 cap 或資料可用性使兩組實際曝險／名單不同，必須列出混淆並拒絕宣稱純配置增益，不能只靠相同目標 gross exposure 宣稱公平。驗權重／風險貢獻與含成本績效；換手、風險集中等診斷在現有輸出不足時明列缺口，不假定比較器已有全部指標。
+- **證據與判斷**：沿用符合該問題的既有資料、split、purge／embargo 及獨立統計單位，保留所有同情境結果，不各挑最佳格。`compare_strategy_matrices.py` 已有報酬／MDD／score 差值，但沒有因此證明相對 baseline 的成對統計顯著性；候選變體須納入完整 hypothesis family。正式推進前須固定成對端點、門檻、多重比較與 sealed freshness；development-only 結果只能診斷，樣本或 provenance 不足即停止，不另建 gate 繞過。
+
+Why not less：僅登記套件名稱會漏掉零權重回退、候選白名單及 Forecast 隔離等真實接入障礙。Why not more：未有配置增益或計算缺口量測，現在新增 optimizer／adapter／執行平台沒有依據。Do not absorb：外部回測引擎、CPCV split authority、額外 scheduler／queue／ledger／registry、批次模型下載、production 權重或排名變更。
+
+### 證據、來源與本次驗證範圍
+
+依 §15，以下 material claims 共用 metadata：`observed_at=2026-11-25`；`confidence=HIGH` 僅指來源與程式語意查證，不指台股有效性；`owner=NEW-TOP10 Mainline`；`conflict_with=NONE` 指未發現 governing contract 互相衝突，表列接入缺口仍保留。外部 `authority_level=PRIMARY_DONOR_SOURCE_ONLY`，本機為 `CURRENT_SOURCE_AND_COMMITTED_DECISION`。`source_repo`／`source_sha_or_version` 如各列；本機來源均為上述本機 SHA；連結與範圍即 `source_path_or_official_url`／`source_range_or_section`；「影響／未知」分別是 `implication`／`open_question`。
+
+| claim_id／claim | classification | source_repo／source_sha_or_version；來源與範圍 | 影響／未知 |
+|---|---|---|---|
+| OSS-M9：風險平價可與反波動率作歷史報酬上的訓練／測試對照 | METHOD_REFERENCE | `skfolio/skfolio` @ `10dc6a5d038df356d60c2a64821721afbfb4f693`；[風險平價範例 L24–65](https://github.com/skfolio/skfolio/blob/10dc6a5d038df356d60c2a64821721afbfb4f693/examples/risk_budgeting/plot_1_risk_parity_variance.py#L24) | 僅借配置方法；台股增益、資源與完整 dependency／license fit 未驗 |
+| OSS-M4：TabICL 的主要比較是表格 benchmark，預訓練規模與欄位數有限制 | MODEL_REFERENCE | `soda-inria/tabicl` @ `9530bd65a7b806f6ad4f9f4335af745577e9d3cc`；[README L7–30、L344–370](https://github.com/soda-inria/tabicl/blob/9530bd65a7b806f6ad4f9f4335af745577e9d3cc/README.md#L344) | 歸 M4，非 B0 搜尋；本機同資料 baseline、checkpoint 使用條件與資源未驗 |
+| OSS-FC：Chronos-2 評估入口沿用 MASE／WQL evaluator | FORECAST_REFERENCE | `amazon-science/chronos-forecasting` @ `1224fafa91e1ecd6674f5204066b159e40b5e4a1`；[evaluate.py L146–165、L291–338](https://github.com/amazon-science/chronos-forecasting/blob/1224fafa91e1ecd6674f5204066b159e40b5e4a1/scripts/evaluation/evaluate.py#L146) | 歸 FC1／FC2；未證明可轉策略收益或具合格預訓練時界 |
+| OSS-KR：Kronos 範例的持倉／換股／成本不是本專案策略 | FORECAST_REFERENCE | `shiyu-coder/Kronos` @ `67b630e67f6a18c9e9be918d9b4337c960db1e9a`；[config.py L21–22、L112–114](https://github.com/shiyu-coder/Kronos/blob/67b630e67f6a18c9e9be918d9b4337c960db1e9a/finetune/config.py#L112)、[qlib_test.py L120–138、L275–281](https://github.com/shiyu-coder/Kronos/blob/67b630e67f6a18c9e9be918d9b4337c960db1e9a/finetune/qlib_test.py#L120) | 不導入 Qlib demo；台股輸出與樣本外效用未驗 |
+| LOCAL-W：權重欄位存在，但非正權重會回退，情境差值不是增益檢定 | SOURCE_SEMANTICS_CONFIRMED | `bluemaple18-home/NEW-TOP10`；[read_ranking／portfolio_weights](../scripts/run_backtest_replay.py)、[compare()](../scripts/compare_strategy_matrices.py)、[PortfolioPolicy](../app/trading/portfolio_policy.py) | M9 需權重相容性及成對端點；本輪未執行數值 probe |
+| LOCAL-M：現有模型實驗白名單不是通用模型插槽 | EXISTING_SCOPE_CONFIRMED | `bluemaple18-home/NEW-TOP10`；[SUPPORTED_CANDIDATES／LEDGER_CONTRACTS](../scripts/build_model_experiment_plan.py)、[模型研究契約](architecture/MODEL_IMPROVEMENT_LOOP.md#研究治理契約) | 不直接加入 TabICL model type；具體最小接入範圍待固定問題 |
+| LOCAL-G：B0／R14 仍有已提交 NO-GO；Forecast observation 與策略隔離 | EXISTING_BOUNDARY_CONFIRMED | `bluemaple18-home/NEW-TOP10`；上述 B0／R14 裁決、[FC2 驗收邊界](tasks/2026-09-02_CARD-NEW-TOP10-FC2-VENDOR-NEUTRAL-FORECAST-END-TO-END-FIXTURE.md)、[forecast contract](../app/research/forecast_contracts.py) | 本輪評估不新增執行權；當前資料容量與真模型 executor 未驗 |
+
+本次驗證只包含 CodeGraph-first（未涵蓋的精確入口再以限域 `rg`／`sed` 核對）、官方 GitHub commit pin 與六份固定版本原始檔讀取、文件內連結／來源追溯、changed-file allowlist 與 `git diff --check`。沒有訓練、下載權重、套件安裝、數值 probe、資料容量／效能 benchmark、sealed outcome、replay 或 runtime 驗證；不據此宣稱任何候選能提升台股績效或已可開工。
