@@ -137,7 +137,7 @@ def external_review_decisions(summary: dict[str, Any], path: Path | None) -> lis
             "owner_bot": "External Review Bot",
             "formal_agent": "disagreement_next_actions",
             "title": "TOP10 報牌外部檢核有分歧，需要決定後續處置",
-            "why_decision_needed": "ChatGPT / Gemini 的反對點不能直接改排名，必須由你決定要轉研究卡、先人工複核，或暫時擱置。",
+            "why_decision_needed": "外部 Reviewer 的反對點不能直接改排名，必須由你決定要轉研究卡、先人工複核，或暫時擱置。",
             "recommended_option": "同意轉成研究卡，交給迷霧與研究 worker 排隊驗證。",
             "options": [
                 "同意轉成研究卡",

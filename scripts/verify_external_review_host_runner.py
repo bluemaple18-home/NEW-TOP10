@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from external_review_provider_contract import provider_artifact_errors
+from external_review_provider_contract import REVIEW_PROVIDER_MODES, provider_artifact_errors, review_providers
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +16,6 @@ STATUS_SCHEMA_VERSION = "external-review-host-runner-status.v1"
 SUMMARY_SCHEMA_VERSION = "external-review-host-runner-summary.v1"
 STATUS_VALUES = {"OK", "PARTIAL", "FAILED", "SKIPPED", "RUNNING"}
 PROVIDER_VALUES = {"OK", "FAILED", "SKIPPED", "PENDING"}
-PROVIDERS = ("chatgpt", "gemini")
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,7 +86,9 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
     if manifest_path and payload.get("manifest_refused") is not True:
         errors.append("manifest_path exists but manifest_refused is not true")
 
-    for provider in PROVIDERS:
+    mode = payload.get("provider_mode", "browser")
+    check_enum(mode, "provider_mode", set(REVIEW_PROVIDER_MODES), errors)
+    for provider in review_providers(mode):
         provider_payload = payload.get(provider)
         if not isinstance(provider_payload, dict):
             errors.append(f"{provider}: must be object")

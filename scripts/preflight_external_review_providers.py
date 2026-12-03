@@ -15,26 +15,30 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from external_review_provider_contract import REVIEW_PROVIDER_MODES, SUPPORTED_REVIEW_PROVIDERS, review_providers
 from run_external_review_host_runner import run_provider_preflight  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-PROVIDERS = ("chatgpt", "gemini")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Preflight external review providers without sending a packet.")
     parser.add_argument("--date", default=datetime.now().date().isoformat())
-    parser.add_argument("--provider", action="append", choices=PROVIDERS)
+    parser.add_argument("--provider", action="append", choices=SUPPORTED_REVIEW_PROVIDERS)
     parser.add_argument("--output", default=None)
-    parser.add_argument("--provider-mode", choices=("browser", "api"),
+    parser.add_argument("--provider-mode", choices=REVIEW_PROVIDER_MODES,
                         default=os.environ.get("TOP10_EXTERNAL_REVIEW_PROVIDER_MODE", "browser"))
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    providers = tuple(args.provider or PROVIDERS)
+    expected = review_providers(args.provider_mode)
+    providers = tuple(args.provider or expected)
+    if not set(providers).issubset(expected) or len(set(providers)) != len(providers):
+        print("EXTERNAL_REVIEW_PROVIDER_SELECTION_INVALID", file=sys.stderr)
+        return 1
     checks = []
     for provider in providers:
         template = (
@@ -42,11 +46,13 @@ def main(argv: list[str] | None = None) -> int:
             if provider == "chatgpt"
             else "bash scripts/review_gemini_chrome.sh --date {date} --packet {packet}"
         )
-        if args.provider_mode == "api":
-            from external_review_api_provider import api_credential
+        if args.provider_mode != "browser":
+            from external_review_api_provider import provider_available
 
             try:
-                reason = None if api_credential(provider) else "api_credential_missing"
+                reason = None if provider_available(provider) else (
+                    "claude_code_subscription_unavailable" if provider == "claude" else "api_credential_missing"
+                )
             except OSError:
                 reason = "api_credentials_unreadable"
             result = {"status": "FAILED" if reason else "OK", "reason": reason, "phase": "credential_presence"}
@@ -97,6 +103,7 @@ def normalize_provider_check(provider: str, result: dict[str, Any]) -> dict[str,
             "kind": classify_blocker(blocker_code, str(result.get("stderr_tail") or "")),
             "manual_action_required": blocker_code in {
                 "session_expired", "composer_missing", "api_credential_missing", "api_credentials_unreadable",
+                "claude_code_subscription_unavailable",
             },
         },
         "evidence": {

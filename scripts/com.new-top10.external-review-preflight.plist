@@ -31,7 +31,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>TOP10_EXTERNAL_REVIEW_PROVIDER_MODE</key>
-        <string>api</string>
+        <string>claude</string>
     </dict>
 
     <key>RunAtLoad</key>

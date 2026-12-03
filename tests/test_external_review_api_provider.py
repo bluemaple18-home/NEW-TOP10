@@ -53,6 +53,24 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
         self.assertEqual("application/json", config["responseMimeType"])
         self.assertIn("grounding_proof", config["responseJsonSchema"]["required"])
 
+    def test_claude_requires_native_opus_4_8_receipt(self) -> None:
+        payload = {"provider": "claude", "review_date": "2026-12-03"}
+        envelope = {"cli_exit_code": 0, "is_error": False, "structured_output": payload,
+                    "modelUsage": {"claude-opus-4-8": {"outputTokens": 1}}}
+        self.assertEqual(payload, json.loads(api.extract_claude_output(envelope)))
+        with self.assertRaisesRegex(RuntimeError, "model_identity_mismatch"):
+            api.extract_claude_output({**envelope, "modelUsage": {"claude-opus-4-7": {}}})
+
+    def test_claude_dry_run_preserves_its_provider_identity(self) -> None:
+        packet = sample_packet()
+        raw = build_dry_run_review("claude", "2026-11-23", packet)
+        normalized = normalize_payload(provider="claude", review_date="2026-11-23",
+                                       raw_payload=raw, raw_text=json.dumps(raw, ensure_ascii=False),
+                                       packet=packet)
+        self.assertEqual("claude", normalized["provider"])
+        self.assertEqual("ACCEPTED", normalized["status"])
+        self.assertEqual([], validate(normalized))
+
     def test_paid_run_does_not_create_host_attempt_if_either_key_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             args = ["run_external_review_host_runner", "--date", "2026-12-03",

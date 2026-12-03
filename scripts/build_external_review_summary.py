@@ -8,17 +8,17 @@ import json
 from pathlib import Path
 from typing import Any
 
-from external_review_provider_contract import provider_artifact_errors
+from external_review_provider_contract import REVIEW_PROVIDER_MODES, provider_artifact_errors, review_providers
 
 
 SCHEMA_VERSION = "external-review-summary.v1"
 REVIEW_SCHEMA_VERSION = "external-review.v1"
-PROVIDERS = ("chatgpt", "gemini")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="build daily external review summary")
     parser.add_argument("--date", required=True)
+    parser.add_argument("--provider-mode", choices=REVIEW_PROVIDER_MODES, default="browser")
     parser.add_argument("--artifacts-dir", default=Path("artifacts/external_review"), type=Path)
     return parser.parse_args()
 
@@ -26,7 +26,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     review_dir = args.artifacts_dir / args.date
-    reviews = load_reviews(review_dir, args.date)
+    reviews = load_reviews(review_dir, args.date, args.provider_mode)
     summary = build_summary(args.date, reviews)
 
     json_path = review_dir / f"external_review_summary_{args.date}.json"
@@ -37,9 +37,9 @@ def main() -> int:
     return 0
 
 
-def load_reviews(review_dir: Path, review_date: str) -> list[dict[str, Any]]:
+def load_reviews(review_dir: Path, review_date: str, provider_mode: str = "browser") -> list[dict[str, Any]]:
     reviews: list[dict[str, Any]] = []
-    for provider in PROVIDERS:
+    for provider in review_providers(provider_mode):
         path = review_dir / f"{provider}_response_{review_date}.json"
         status = review_dir / f"{provider}_collect_status_{review_date}.json"
         raw = review_dir / f"{provider}_raw_{review_date}.txt"

@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -18,13 +20,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from external_review_provider_contract import CLAUDE_REVIEW_MODEL, SUPPORTED_REVIEW_PROVIDERS
 from rewrite_clawd_publish_message_llm import DEFAULT_ENV_FILE, load_env_file, split_values
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "external-review.v1"
 MAX_REVIEW_OUTPUT_TOKENS = 8192
-PROVIDERS = ("chatgpt", "gemini")
+PROVIDERS = SUPPORTED_REVIEW_PROVIDERS
 
 
 def parse_args() -> argparse.Namespace:
@@ -55,7 +58,7 @@ def main() -> int:
         "generated_at": started_at,
         "provider": args.provider,
         "review_date": args.date,
-        "provider_mode": "api",
+        "provider_mode": "claude_cli" if args.provider == "claude" else "api",
         "dry_run": bool(args.dry_run),
         "packet_path": repo_relative(packet_path),
         "raw_path": repo_relative(raw_path),
@@ -73,6 +76,7 @@ def main() -> int:
         else:
             providers = {
                 "chatgpt": (call_openai, extract_openai_output_text),
+                "claude": (call_claude, extract_claude_output),
                 "gemini": (call_gemini, extract_gemini_output_text),
             }
             call, extract = providers[args.provider]
@@ -114,6 +118,79 @@ def api_credential(provider: str) -> str:
     explicit = values.get("GEMINI_API_KEY", "").strip() or values.get("GOOGLE_API_KEY", "").strip()
     shared_keys = split_values(values.get("GEMINI_API_KEYS", ""))
     return explicit or (shared_keys[0] if shared_keys else "")
+
+
+def claude_cli_path() -> str | None:
+    node_path = os.environ.get("NODE_BIN")
+    search_path = os.environ.get("PATH", "")
+    if node_path:
+        search_path = os.pathsep.join((str(Path(node_path).parent), search_path))
+    return shutil.which("claude", path=search_path)
+
+
+def claude_cli_env() -> dict[str, str]:
+    # 使用原生訂閱登入；禁止繼承可能將同一資料送到其他帳戶的 API 或代理設定。
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))
+           and key not in {"CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE"}}
+    return {**env, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+            "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
+
+
+def provider_available(provider: str) -> bool:
+    if provider != "claude":
+        return bool(api_credential(provider))
+    executable = claude_cli_path()
+    if not executable:
+        return False
+    try:
+        result = subprocess.run(
+            [executable, "auth", "status", "--json"], env=claude_cli_env(),
+            capture_output=True, text=True, timeout=12, check=False,
+        )
+        data = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    return (
+        result.returncode == 0 and isinstance(data, dict) and data.get("loggedIn") is True
+        and data.get("authMethod") == "claude.ai" and data.get("apiProvider") == "firstParty"
+    )
+
+
+def call_claude(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
+    executable = claude_cli_path()
+    if not executable or not provider_available("claude"):
+        raise RuntimeError("claude_code_subscription_unavailable")
+    workdir = Path(os.environ.get("TMPDIR", "")).resolve()
+    if not workdir.is_dir() or not workdir.is_relative_to("/Volumes"):
+        raise RuntimeError("claude_code_external_workdir_required")
+    result = subprocess.run(
+        [executable, "--print", "--model", CLAUDE_REVIEW_MODEL, "--safe-mode", "--restricted",
+         "--permission-mode", "plan", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+         "--no-chrome", "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
+         "--json-schema", json.dumps(external_review_json_schema(packet))],
+        input=reviewer_instructions("claude", review_date) + "\n\n" + review_input(packet),
+        cwd=workdir, env=claude_cli_env(), capture_output=True, text=True, check=False, timeout=120,
+    )
+    try:
+        response = json.loads(result.stdout)
+    except ValueError as error:
+        raise RuntimeError(f"claude_code_response_unavailable exit={result.returncode}") from error
+    if not isinstance(response, dict):
+        raise RuntimeError("claude_code_response_not_object")
+    response["cli_exit_code"] = result.returncode
+    return response
+
+
+def extract_claude_output(response: dict[str, Any]) -> str:
+    if response.get("cli_exit_code") != 0 or response.get("is_error") is not False:
+        raise RuntimeError("claude_code_failed")
+    if set(object_value(response.get("modelUsage"))) != {CLAUDE_REVIEW_MODEL}:
+        raise RuntimeError("claude_code_model_identity_mismatch")
+    structured = response.get("structured_output")
+    if not isinstance(structured, dict):
+        raise RuntimeError("claude_code_structured_output_missing")
+    return json.dumps(structured, ensure_ascii=False)
 
 
 def call_openai(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:

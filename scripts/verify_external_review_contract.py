@@ -8,10 +8,12 @@ import json
 from pathlib import Path
 from typing import Any
 
+from external_review_provider_contract import SUPPORTED_REVIEW_PROVIDERS
+
 
 SCHEMA_VERSION = "external-review.v1"
 
-ALLOWED_PROVIDERS = {"chatgpt", "gemini"}
+ALLOWED_PROVIDERS = set(SUPPORTED_REVIEW_PROVIDERS)
 ALLOWED_VERDICTS = {"excellent", "good", "mixed", "poor"}
 ALLOWED_OBSERVATION_TYPES = {"strength", "weakness", "risk", "missed_opportunity"}
 ALLOWED_SEVERITIES = {"low", "medium", "high"}

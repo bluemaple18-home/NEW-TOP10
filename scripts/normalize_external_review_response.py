@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from external_review_provider_contract import MIN_RAW_CHARS, has_smoke_marker
+from external_review_provider_contract import MIN_RAW_CHARS, SUPPORTED_REVIEW_PROVIDERS, has_smoke_marker
 from verify_external_review_contract import validate as validate_legacy_contract
 
 SCHEMA_VERSION = "external-review.v1"
@@ -21,7 +21,7 @@ class ContractError(ValueError):
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="validate raw external review into external-review.v1")
-    parser.add_argument("--provider", required=True, choices=["chatgpt", "gemini"])
+    parser.add_argument("--provider", required=True, choices=SUPPORTED_REVIEW_PROVIDERS)
     parser.add_argument("--date", required=True)
     parser.add_argument("--raw", required=True, type=Path)
     parser.add_argument("--packet", required=True, type=Path)

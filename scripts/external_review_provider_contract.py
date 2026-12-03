@@ -7,6 +7,16 @@ import json
 from pathlib import Path
 from typing import Any
 
+LEGACY_REVIEW_PROVIDERS = ("chatgpt", "gemini")
+CLAUDE_REVIEW_PROVIDERS = ("claude", "gemini")
+SUPPORTED_REVIEW_PROVIDERS = (*LEGACY_REVIEW_PROVIDERS, "claude")
+REVIEW_PROVIDER_MODES = ("browser", "api", "claude")
+CLAUDE_REVIEW_MODEL = "claude-opus-4-8"
+
+
+def review_providers(mode: str) -> tuple[str, str]:
+    return CLAUDE_REVIEW_PROVIDERS if mode == "claude" else LEGACY_REVIEW_PROVIDERS
+
 
 MIN_RAW_CHARS = 500
 SMOKE_MARKERS = (

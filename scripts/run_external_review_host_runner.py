@@ -22,7 +22,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from external_review_provider_contract import provider_artifact_errors
+from external_review_provider_contract import (
+    REVIEW_PROVIDER_MODES, SUPPORTED_REVIEW_PROVIDERS, provider_artifact_errors, review_providers,
+)
 from top10_agent_status import build_event, write_agent_event
 from openclaw_gateway_sender import stable_idempotency_key
 from send_clawd_publish_message import load_config
@@ -32,7 +34,6 @@ from verify_daily_publish_workflow import extract_send_status_message_id
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 STATUS_SCHEMA_VERSION = "external-review-host-runner-status.v1"
 SUMMARY_SCHEMA_VERSION = "external-review-host-runner-summary.v1"
-PROVIDERS = ("chatgpt", "gemini")
 ALLOWED_STATUS = {"OK", "PARTIAL", "FAILED", "SKIPPED", "RUNNING"}
 
 
@@ -60,7 +61,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--provider",
         action="append",
-        choices=PROVIDERS,
+        choices=SUPPORTED_REVIEW_PROVIDERS,
         help="只跑指定 provider；可重複指定。預設跑 chatgpt + gemini",
     )
     parser.add_argument(
@@ -70,7 +71,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--provider-mode",
-        choices=["api", "browser"],
+        choices=REVIEW_PROVIDER_MODES,
         default=os.environ.get("TOP10_EXTERNAL_REVIEW_PROVIDER_MODE", "browser"),
         help="provider 主幹模式；正式預設 browser，api 僅作明確切換的備援",
     )
@@ -97,11 +98,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    if args.provider_mode == "api" and not (args.dry_run_provider_api or args.skip_provider_submit):
-        from external_review_api_provider import api_credential
+    expected_providers = review_providers(args.provider_mode)
+    providers = tuple(args.provider or expected_providers)
+    if not set(providers).issubset(expected_providers) or len(set(providers)) != len(providers):
+        print("EXTERNAL_REVIEW_PROVIDER_SELECTION_INVALID", file=sys.stderr)
+        return 1
+    if args.provider_mode != "browser" and not (args.dry_run_provider_api or args.skip_provider_submit):
+        from external_review_api_provider import provider_available
 
         try:
-            missing = [provider for provider in (args.provider or PROVIDERS) if not api_credential(provider)]
+            missing = [provider for provider in providers if not provider_available(provider)]
         except OSError:
             print("EXTERNAL_REVIEW_API_CREDENTIALS_UNREADABLE", file=sys.stderr)
             return 1
@@ -111,7 +117,6 @@ def main() -> int:
     artifacts_dir = resolve_project_path(args.artifacts_dir)
     automation_status = read_json_if_exists(artifacts_dir / "automation_status.json")
     run_date = args.date or str(automation_status.get("run_date") or datetime.now().date().isoformat())
-    providers = tuple(args.provider or PROVIDERS)
 
     host_dir = artifacts_dir / "host_runner" / run_date
     host_dir.mkdir(parents=True, exist_ok=True)
@@ -132,7 +137,7 @@ def main() -> int:
             return 1
     started_at = datetime.now(timezone.utc).isoformat()
 
-    status = initial_status(run_date, artifacts_dir, status_path, host_summary_path, providers)
+    status = initial_status(run_date, artifacts_dir, status_path, host_summary_path, providers, args.provider_mode)
     write_json(status_path, status)
     write_status_event(
         artifacts_dir=artifacts_dir,
@@ -244,7 +249,7 @@ def main() -> int:
                 break
 
         current_ok = [name for name in providers if status[name]["status"] == "OK"]
-        if set(current_ok) != set(PROVIDERS):
+        if set(current_ok) != set(expected_providers):
             # 不重讀舊成功摘要；失敗只寫本次 host 狀態，保留舊外部證據。
             status["status"] = "PARTIAL" if current_ok else "FAILED"
             status["notes"].append("summary withheld: both providers must verify the current packet")
@@ -265,6 +270,8 @@ def main() -> int:
                 "scripts/build_external_review_summary.py",
                 "--date",
                 run_date,
+                "--provider-mode",
+                args.provider_mode,
                 "--artifacts-dir",
                 str(artifacts_dir / "external_review"),
             ]
@@ -357,6 +364,7 @@ def initial_status(
     status_path: Path,
     host_summary_path: Path,
     providers: tuple[str, ...],
+    provider_mode: str = "browser",
 ) -> dict[str, Any]:
     review_dir = artifacts_dir / "external_review" / run_date
     status: dict[str, Any] = {
@@ -375,7 +383,8 @@ def initial_status(
         "host_runner_summary_path": repo_relative(host_summary_path),
         "notes": [],
     }
-    for provider in PROVIDERS:
+    status["provider_mode"] = provider_mode
+    for provider in review_providers(provider_mode):
         status[provider] = provider_defaults(provider, run_date, artifacts_dir, enabled=provider in providers)
     return status
 
@@ -400,6 +409,8 @@ def provider_target(provider: str) -> str:
         return "TOP10_CHATGPT_URL_PART browser provider or OpenAI API fallback"
     if provider == "gemini":
         return "TOP10_GEMINI_URL_PART browser provider or Gemini API fallback"
+    if provider == "claude":
+        return "Claude Code / claude-opus-4-8"
     return provider
 
 
@@ -558,7 +569,7 @@ def run_provider(
         before = {path: (path.stat().st_mtime_ns, file_sha256(path)) if path.is_file() else None
                   for path in (raw_path, collect_status_path)}
         if not skip_submit:
-            if provider_mode == "api":
+            if provider_mode in {"api", "claude"}:
                 command = [
                     python_bin(),
                     "scripts/external_review_api_provider.py",
@@ -576,7 +587,7 @@ def run_provider(
                 state["preflight"] = {
                     "status": "OK",
                     "reason": None,
-                    "mode": "api",
+                    "mode": "claude_cli" if provider == "claude" else "api",
                     "dry_run": dry_run_provider_api,
                 }
             else:
@@ -769,7 +780,7 @@ def run_command(command: list[str]) -> CommandResult:
 def write_host_summary(path: Path, status: dict[str, Any], external_summary: dict[str, Any] | None) -> None:
     external_provider_rows = external_summary_provider_rows(external_summary)
     provider_rows = []
-    for provider in PROVIDERS:
+    for provider in review_providers(status.get("provider_mode", "browser")):
         provider_state = status.get(provider) if isinstance(status.get(provider), dict) else {}
         external_provider = external_provider_rows.get(provider, {})
         provider_rows.append(
