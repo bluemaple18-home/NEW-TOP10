@@ -443,6 +443,9 @@ class DataFetcherOrchestrator:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.all_source_logs = []
+        self.reused_daily_close = None
+        self.reused_dates = []
+        self.fetched_dates = []
         
         # 建立限流器 (Semaphore) - TWSE RWD 在全量回補時對併發很敏感，先以單日序列化確保資料完整。
         self.semaphore = asyncio.Semaphore(1)
@@ -490,6 +493,11 @@ class DataFetcherOrchestrator:
     async def _run_async_fetch(self, start_date: str, end_date: str) -> pd.DataFrame:
         """非同步主迴圈"""
         date_range = pd.date_range(start=start_date, end=end_date, freq='B')
+        requested = {date.strftime('%Y-%m-%d') for date in date_range}
+        reused = set(self.reused_dates) & requested
+        reused.discard(pd.Timestamp(end_date).strftime('%Y-%m-%d'))
+        date_range = [date for date in date_range if date.strftime('%Y-%m-%d') not in reused]
+        self.fetched_dates = [date.strftime('%Y-%m-%d') for date in date_range]
         logger.info(f"計畫擷取: {start_date} ~ {end_date} ({len(date_range)} 天) - Async Mode")
         
         connector = aiohttp.TCPConnector(limit=5) # 限制全域連線數
@@ -507,6 +515,19 @@ class DataFetcherOrchestrator:
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
+        if self.reused_daily_close is not None:
+            fresh = pd.concat(all_results, ignore_index=True) if all_results else pd.DataFrame()
+            if fresh.empty or not {'date', 'market'}.issubset(fresh.columns):
+                raise RuntimeError(f'QUOTE_END_DATE_INCOMPLETE date={end_date}')
+            observed_dates = pd.to_datetime(fresh['date'], errors='coerce')
+            end_markets = set(fresh.loc[observed_dates == pd.Timestamp(end_date), 'market'])
+            if not {'TWSE', 'TPEX'}.issubset(end_markets):
+                raise RuntimeError(f'QUOTE_END_DATE_INCOMPLETE date={end_date}')
+
+        if self.reused_daily_close is not None and not self.reused_daily_close.empty:
+            cached = self.reused_daily_close[pd.to_datetime(self.reused_daily_close['date']).dt.strftime('%Y-%m-%d').isin(reused)]
+            if not cached.empty:
+                all_results.append(cached)
         if not all_results:
             logger.error("未擷取到任何有效資料。")
             return pd.DataFrame()
@@ -537,6 +558,8 @@ class DataFetcherOrchestrator:
                 
         except Exception as e:
             logger.error(f"Async fetch failed: {e}")
+            if self.reused_daily_close is not None:
+                raise
             return pd.DataFrame()
             
         finally:

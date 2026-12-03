@@ -4,15 +4,18 @@ ETL 階段：資料擷取 (Fetch Stage)
 整合 DataFetcher 與 FinMind 資料
 """
 from datetime import datetime, timezone
+import hashlib
+import json
 import logging
 import os
+import re
 
 import pandas as pd
 from pathlib import Path
 from .base import PipelineStage
 from app.data.reference_repository import ReferenceRepository
 from app.data_fetcher import DataFetcherOrchestrator
-from app.pipeline.daily_close_snapshot import materialize_daily_close_snapshot
+from app.pipeline.daily_close_snapshot import RECORD_COLUMNS, load_daily_close_snapshot, materialize_daily_close_snapshot
 from app.pipeline.validation_snapshot import (
     ValidationSnapshotProvider,
     load_validation_snapshot_from_environment,
@@ -25,6 +28,95 @@ from app.finmind_integrator import (
 
 FINMIND_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 logger = logging.getLogger(__name__)
+
+
+def _daily_close_source_counts(actual: dict, expected: dict) -> dict:
+    """分開驗穩定來源與逐日擷取證據；缺少筆數的舊快照不直接重用。"""
+    stable = dict(actual)
+    endpoint = dict(stable.get('endpoint_contract', {}))
+    counts = endpoint.pop('daily_record_counts', {})
+    has_provenance = 'incremental_provenance' in endpoint
+    provenance = endpoint.pop('incremental_provenance', None)
+    stable['endpoint_contract'] = endpoint
+    if stable != expected:
+        raise ValueError('Daily Close 來源不是指定的官方雙市場端點')
+
+    def valid_date(value):
+        if not isinstance(value, str):
+            return False
+        try:
+            return datetime.strptime(value, '%Y-%m-%d').date().isoformat() == value
+        except ValueError:
+            return False
+
+    if not isinstance(counts, dict) or any(
+        not valid_date(day) or not isinstance(markets, dict) or not markets
+        or set(markets) - {'TWSE', 'TPEX'}
+        or any(type(count) is not int or count <= 0 for count in markets.values())
+        for day, markets in counts.items()
+    ):
+        raise ValueError('Daily Close 擷取筆數證據無效')
+    if has_provenance:
+        if (not isinstance(provenance, dict)
+                or set(provenance) != {'manifest_id', 'fetched_at', 'reused_dates', 'fetched_dates'}
+                or not isinstance(provenance['manifest_id'], str)
+                or not re.fullmatch(r'sha256:[0-9a-f]{64}', provenance['manifest_id'])):
+            raise ValueError('Daily Close 增量來源證據無效')
+        try:
+            observed_at = datetime.fromisoformat(provenance['fetched_at'])
+            if observed_at.tzinfo is None:
+                raise ValueError('缺少時區')
+        except (TypeError, ValueError) as error:
+            raise ValueError('Daily Close 增量來源時間無效') from error
+        for key in ('reused_dates', 'fetched_dates'):
+            dates = provenance[key]
+            if (not isinstance(dates, list) or any(not valid_date(day) for day in dates)
+                    or dates != sorted(set(dates))):
+                raise ValueError('Daily Close 增量來源日期無效')
+        if set(provenance['reused_dates']) & set(provenance['fetched_dates']):
+            raise ValueError('Daily Close 增量來源日期重疊')
+    return counts
+
+
+def _pinned_daily_close(path_text: str, digest: str, source: dict, start: str, end: str):
+    """只載入明確指定且內容雜湊固定的官方快照。"""
+    path = Path(path_text)
+    if not path.is_absolute() or '..' in path.parts or any(p.is_symlink() for p in (path, *path.parents)):
+        raise ValueError('Daily Close manifest 路徑不安全')
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('Daily Close manifest SHA256 格式錯誤')
+    pinned = path.read_bytes()
+    if hashlib.sha256(pinned).hexdigest() != digest:
+        raise ValueError('Daily Close manifest SHA256 不符')
+    pinned_manifest = json.loads(pinned)
+    records_id = pinned_manifest.get('identity_payload', {}).get('records_content_id', '')
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', records_id):
+        raise ValueError('Daily Close records identity 無效')
+    records_path = path.parent.parent / 'data' / f'{records_id[7:]}.jsonl.gz'
+    if any(p.is_symlink() for p in (records_path, *records_path.parents)):
+        raise ValueError('Daily Close records 路徑不安全')
+    snapshot = load_daily_close_snapshot(path)
+    if any(p.is_symlink() for p in (snapshot.records_path, *snapshot.records_path.parents)):
+        raise ValueError('Daily Close records 路徑不安全')
+    if snapshot.manifest != pinned_manifest:
+        raise ValueError('Daily Close manifest 載入期間變更')
+    identity = snapshot.manifest['identity_payload']
+    counts = _daily_close_source_counts(identity['source'], source)
+    if identity['observation_evidence']['expected_markets'] != ['TPEX', 'TWSE']:
+        raise ValueError('Daily Close 來源不是指定的官方雙市場端點')
+    frame = snapshot.frame
+    end_date = pd.Timestamp(end)
+    if not frame.empty and frame['date'].max() > end_date:
+        raise ValueError('Daily Close 包含超出結束日的資料')
+    eligible = frame[(frame['date'] >= pd.Timestamp(start)) & (frame['date'] < end_date)]
+    observed_counts = eligible.groupby(['date', 'market']).size().unstack(fill_value=0)
+    # 雙市場各出現一筆不能證明沒漏股；只有與原成功擷取筆數完全相同的日期可跳過請求。
+    dates = sorted(
+        date.strftime('%Y-%m-%d') for date, values in observed_counts.iterrows()
+        if set(counts.get(date.strftime('%Y-%m-%d'), {})) == {'TWSE', 'TPEX'}
+        and counts[date.strftime('%Y-%m-%d')] == {market: int(count) for market, count in values.items()}
+    )
+    return snapshot, eligible.loc[eligible['date'].isin(pd.to_datetime(dates)), list(RECORD_COLUMNS)].copy(), dates
 
 
 def _finmind_token() -> str | None:
@@ -70,6 +162,7 @@ class FetchStage(PipelineStage):
                     'finalization_authority': 'OFFICIAL_FINALIZED_DAILY_ENDPOINT_V1',
                 },
             }
+
         else:
             orchestrator = DataFetcherOrchestrator(data_dir=str(context['dirs']['raw']))
             daily_close_source = {
@@ -93,11 +186,40 @@ class FetchStage(PipelineStage):
                     },
                 },
             }
+            manifest_path = os.environ.get('TOP10_DAILY_CLOSE_MANIFEST', '')
+            manifest_sha = os.environ.get('TOP10_DAILY_CLOSE_MANIFEST_SHA256', '')
+            if bool(manifest_path) != bool(manifest_sha):
+                raise ValueError('Daily Close manifest 路徑與 SHA256 必須同時指定')
+            if manifest_path:
+                prior, reused, dates = _pinned_daily_close(manifest_path, manifest_sha, daily_close_source, context['start_date'], context['end_date'])
+                orchestrator.reused_daily_close = reused
+                orchestrator.reused_dates = dates
 
         df = orchestrator.fetch_historical_data(
             start_date=context['start_date'],
             end_date=context['end_date']
         )
+
+        if not validation_mode and manifest_path:
+            provenance = {
+                'manifest_id': prior.manifest['snapshot_id'],
+                'fetched_at': prior.manifest['identity_payload']['fetched_at'],
+                'reused_dates': orchestrator.reused_dates,
+                'fetched_dates': orchestrator.fetched_dates,
+            }
+            daily_close_source['endpoint_contract']['incremental_provenance'] = provenance
+            context['stats']['incremental_daily_close'] = provenance
+
+        if not validation_mode:
+            counts = {}
+            if manifest_path:
+                prior_counts = prior.manifest['identity_payload']['source']['endpoint_contract'].get('daily_record_counts', {})
+                counts.update({day: prior_counts[day] for day in orchestrator.reused_dates})
+            for record in getattr(orchestrator, 'all_source_logs', ()):
+                if record.get('status') == 'success' and record.get('source') in {'TWSE', 'TPEX'}:
+                    day = pd.Timestamp(record['date']).strftime('%Y-%m-%d')
+                    counts.setdefault(day, {})[record['source']] = record['records']
+            daily_close_source['endpoint_contract']['daily_record_counts'] = counts
 
         daily_close = materialize_daily_close_snapshot(
             df,
@@ -120,11 +242,18 @@ class FetchStage(PipelineStage):
         if df.empty:
             raise ValueError("資料擷取失敗，產出為空")
 
+        df = self._filter_tradable_universe(df, context)
+        df = self._dedupe_trade_keys(df, context)
+
         if not validation_mode:
             token = _finmind_token()
+            from app.pipeline.source_readiness import wait_for_institutional_publication
+            publication_receipt = context['stats'].setdefault('institutional_publication', {})
             try:
-                # 價格快照已落檔；預留最多 200 檔 × 兩個資料集與 SDK 建構成本。
-                quota = preflight_finmind_quota(token, FINMIND_TOP_N * 2)
+                quota = wait_for_institutional_publication(df, context['end_date'], publication_receipt, token)
+                if quota is None:
+                    # 歷史窗口無當日發布等待，沿原額度預檢。
+                    quota = preflight_finmind_quota(token, FINMIND_TOP_N * 2)
             except FinMindQuotaError as exc:
                 status = (
                     'quota_exhausted' if exc.reason_code == 'FINMIND_QUOTA_EXHAUSTED'
@@ -138,16 +267,11 @@ class FetchStage(PipelineStage):
                 self.logger.warning("FinMind 額度預檢停止抓取 reason_code=%s", exc.reason_code)
                 raise
 
-        df = self._filter_tradable_universe(df, context)
-        df = self._dedupe_trade_keys(df, context)
-            
         # 離線驗收使用獨立法人原始快照；正式路徑沿用 FinMind 並對缺口官方補回。
         if validation_mode:
             from app.pipeline.institutional_snapshot import (
                 INPUT_ENV, REQUIRED_ENV, load_institutional_snapshot_from_environment,
             )
-            import os
-
             if os.environ.get(INPUT_ENV) or os.environ.get(REQUIRED_ENV) == '1':
                 source, metadata = load_institutional_snapshot_from_environment()
                 finmind = FinMindIntegrator(offline=True)
@@ -162,6 +286,8 @@ class FetchStage(PipelineStage):
             finmind = None
             try:
                 finmind = FinMindIntegrator(token=token)
+                if context['dirs'].get('artifacts') is not None:
+                    finmind.official_cache_dir = (Path(context['dirs']['artifacts']) / 'tskg' / 't86').absolute()
                 df = finmind.integrate_chip_data(df)
             except Exception as exc:
                 coverage = finmind.coverage_stats() if finmind is not None else {}
@@ -195,8 +321,10 @@ class FetchStage(PipelineStage):
         
         context['stats']['data_fetching'] = {
             'total_records': len(df),
-            'unique_stocks': df['stock_id'].nunique()
+            'unique_stocks': df['stock_id'].nunique(),
         }
+        if not validation_mode and manifest_path:
+            context['stats']['data_fetching']['incremental_daily_close'] = provenance
         context['suspended_list'] = orchestrator.fetch_suspended_stocks_list()
         context['orchestrator'] = orchestrator # 傳遞給後續需要調取資料的階段
         
