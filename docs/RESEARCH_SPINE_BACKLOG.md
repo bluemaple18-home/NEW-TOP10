@@ -2,6 +2,8 @@
 
 更新：2026-09-08
 
+獨立研究與產品候選排序更新：2026-12-03，見 [§7.1](#71-獨立研究與產品候選排序)。
+
 狀態：`CARD_A_CLOSED / F0_ACCEPTED / B0_P1_AND_C0_P1_ACCEPTED / CURRENT_TIP_BASELINE_ACCEPTED / BC_CP1_DECIDED / C0_P2_ACCEPTED_CLOSED / B0_P2_NO_GO_INSUFFICIENT_DECISION_VALUE / B1_TO_D1_NOT_ADMITTED / R14_NO_GO / TALIB_01_P1_REGISTERED_NOT_ADMITTED / ME_D1_P1_BOUNDED_IMPLEMENTATION_INTEGRATED_PUSHED / RADAR_01_P1_A_TO_P1_D_INTEGRATED_PUSHED`
 
 Repository：`bluemaple18-home/NEW-TOP10`
@@ -295,6 +297,27 @@ B4 Regime Finalist         C4 Shadow / Canary Cutover
 | [#17 ME-D1 Daily Close Evidence Slice & Future Market Evidence Seam](https://github.com/bluemaple18-home/NEW-TOP10/issues/17) | `P1 / BOUNDED_IMPLEMENTATION_INTEGRATED_PUSHED / RE-REVIEW_GO / NO_RUNTIME_AUTHORITY` | first slice complete；provider rollout仍需 Owner admission | finalized Daily Close → validated observation → immutable DatasetSnapshot；保留 future Market Evidence seam，**zero Research Spine / Matrix dimension growth** |
 | [#18 RADAR-01 Daily Close Signal Radar Projection](https://github.com/bluemaple18-home/NEW-TOP10/issues/18) | `P1-A/P1-B/P1-C/P1-D MAINLINE_ACCEPTED_INTEGRATED_PUSHED / RE-REVIEW_GO / NO_RUNTIME_AUTHORITY` | P1-C 116 tests＋P1-D 98 tests＋516,169-row validation replays | finalized-Daily scanner、rebuildable SignalOccurrence/no-rank Radar projection、historical statistics 與 relevant base rate 已完成；四個 catalog signals 仍為 `CONTRACT_ONLY`、default eligible/statistics=0；P1-E confluence 未准入；**zero Research Spine / Matrix dimension growth** |
 
+### 7.1 獨立研究與產品候選排序
+
+2026-12-03 Owner 指示將 Market Terminal 能力廣泛列入 backlog 並重排。以下是獨立候選的開卡順序，首選為 `MT-EVIDENCE` 的唯讀缺口盤點。`RESEARCH_ONLY` 可供選擇研究題目，實作仍走原有 admission。既有 [營運前線](operations/CURRENT_OPERATIONAL_FRONTIER.md) 與 §6 的 B/C/D 依賴繼續依各自的權限推進。代碼是 backlog 內的穩定引用，後續工作卡沿既有入口建立。
+
+排序依據是共用資料可信度、既有看盤頁能獨立交付的價值、以及預測增量能否用第一方資料驗證。[ME-D1 快照](evidence/ME-D1-DAILY-CLOSE-SNAPSHOT-IMPLEMENTATION-20260907.md) 已固定盤後資料身分，[K 線工作台](../web/frontend/src/charts/KLineWorkbench.tsx) 已能呈現價位與訊號，[FC2](evidence/2026-09-02_FC2_FORECAST_E2E_FIXTURE.md) 已有可重建的點預測／分位數產物與收據，但驗證使用固定測資。前三項分別沿這三個入口推進。單做疊圖會缺少來源與校準證據，直接搬運模型服務則會先引入資料與程序維護成本。
+
+| 順位／引用 | 狀態與前置 | 最小交付與驗收 |
+|---|---|---|
+| 1 · `MT-EVIDENCE` 盤後資料來源與時效 | `RESEARCH_ONLY`，沿 ME-D1 與現有個股查詢 | 用同一現有快照核對 API、K 線與研究輸入的標的、交易日期、來源及快照身分。抽比上市、上櫃、缺資料及過期情境，交付差異表與最小修正位置。若有缺口，後續只在既有讀取層顯示可用性與來源時間。 |
+| 2 · `MT-CHART` 個股工作台 | `NOT_ADMITTED`，先用 `MT-EVIDENCE` 核定欄位與日期語意 | 用現有 React／KLineCharts 逐片評估日週月切換、十字游標讀值與訊號／價位圖層開關，首片只交日週切換與讀值。回放跨週、休市及切換股票案例，核對 OHLCV 聚合、訊號日期和原交易計畫標線。 |
+| 3 · `MT-BASELINE` 10 交易日預測基準 | `RESEARCH_ONLY`，FC1／FC2 與 `MT-EVIDENCE` 確認的第一方資料 | 預先固定台股樣本、預測起點與向前滾動切窗，以收盤價不變與隨機漫步分位數建立基準。沿 FC2 記錄 `q10/q50/q90`、MAE、pinball loss、80% 覆蓋率與區間寬度。可重跑同一資料身分，檢查 `available_at`、交易日對齊、還原價口徑及缺漏；合成與備援資料不得入樣。 |
+| 4 · `MT-CHALLENGER` 機率預測對照 | `RESEARCH_ONLY`，`MT-BASELINE` 固定盲測窗及比較規則 | 先做一個低依賴的分位數或 conformal 候選，以相同樣本和期數比較基準，記錄各期與盤況的覆蓋率、區間寬度、樣本數及耗時。只有結果顯示具體增益，才逐一評估多變量、Kronos、Darts、NeuralForecast、AutoGluon 或集合預測的額外價值，模型與權重各自查證授權。 |
+| 5 · `MT-BANDS` 預測區間研究檢視 | `NOT_ADMITTED`，`MT-CHART` 完成，且 `MT-BASELINE`／`MT-CHALLENGER` 有可用的校準證據與已審產物 | 由現有個股頁讀取有來源的研究產物，繪出歷史截止點、預測期、中位數與區間。標示預測起點、資料身分、方法及觀測覆蓋率。驗證切股、休市、過期與缺檔的狀態；無可用區間時隱藏疊圖。 |
+| 6 · `RADAR-01 P1-E` 歷史訊號共現 | `NOT_ADMITTED`，沿 P1-A～D，須有獨立准入及合格訊號 | 以現有 RADAR 比較一組訊號共現與 relevant base rate，固定同期間與同股票池，揭露重疊視窗、有效樣本與缺資料。預設合格數為 0 時維持空態。此順位接續原 P1-E 工作，沿用已核收的 P1-A～D。 |
+| 7 · `MT-CONTEXT` 盤後市場背景與資料可用時間 | `RESEARCH_ONLY`，沿現有 market context／regime 讀取與 `MT-EVIDENCE` | 先比較一項既有或可合法重建的背景資料，例如匯率、利差或融資餘額。核對發布延遲、頻率、單位、缺值與修訂，回放一筆收盤後才揭露的資料，確保無法進入當時快照。有增量價值再逐項加入背景欄位或多變量研究。 |
+| 8 · `MT-ALLOCATION` 持倉偏離與再平衡試算 | `RESEARCH_ONLY`，沿現有 PortfolioPolicy 與個股交易計畫 | 用一組台股模擬持倉，核對建議權重、目前權重、現金、最小交易單位、成本和無報價行為。先驗證偏離資訊對檢視持倉有用，再決定是否加唯讀試算；跨幣估值須另有需求與可對帳的匯率來源。 |
+| 9 · `TALIB-01` 指標一致性 | `REGISTERED / NOT_ADMITTED`，沿 [#16](https://github.com/bluemaple18-home/NEW-TOP10/issues/16) | 工作台或 Radar 若有可重現的指標差異，先以現有指標針對單一代表案例比對暖機、缺值與容差。只有既有公式或 provider 確有缺口，再評估最小 conformance slice。 |
+| 10 · `TFM3` 與高成本模型／服務化 | `DEFERRED / LAST / HOLD`，沿 [既有 preflight](evidence/TFM3-RESTRICTED-SHADOW-PREFLIGHT/01-preflight-decision.md) | 先有前述基準、可量測的品質或延遲缺口，以及模型／資料的使用權，才重新評估單模型、受限的 shadow 試驗。SSE、模型服務、GPU 池與即時資料的開卡條件是有可重現的既有交付瓶頸。 |
+
+完成 `MT-EVIDENCE`、`MT-CHART` 和 `MT-BASELINE` 後，核對來源時間、看盤可用性與預測基準可重跑性。`MT-CHALLENGER` 後以預先固定的盲測比較決定 `MT-BANDS` 的區間層。可用性或校準不足時保留為候選。各項先沿既有產物、頁面和研究收據，撤回單項即可回到原入口。資料與排名採原權威來源，Research Matrix 維度為零增量。
+
 ---
 
 ## 8. B0 Phase 1 contract
@@ -547,6 +570,11 @@ B0-P1、C0-P1 只固定直接支援 authority／count／identity／runner seam�
 - PostgreSQL `SKIP LOCKED`。
 - Ray Tune responsibility boundary。
 - Taskiq／Celery（reference only）。
+
+### Market Terminal — 獨立研究與產品候選來源
+
+- 固定為 [2026-12-02 `5fa853e`](https://github.com/ricky5932TW/market-terminal/commit/5fa853e82a1abffe7d3b15e67a7cf7fe1fcf07e0)。吸收 [K 線互動](https://github.com/ricky5932TW/market-terminal/blob/5fa853e82a1abffe7d3b15e67a7cf7fe1fcf07e0/docs/charting-and-indicators.md)、[區間與基準評估](https://github.com/ricky5932TW/market-terminal/blob/5fa853e82a1abffe7d3b15e67a7cf7fe1fcf07e0/forecast_engine/gateway/core/evaluation.py)、[`available_at` 條件](https://github.com/ricky5932TW/market-terminal/blob/5fa853e82a1abffe7d3b15e67a7cf7fe1fcf07e0/forecast_engine/gateway/core/pit_store.py#L669-L681) 與 [持倉偏離試算](https://github.com/ricky5932TW/market-terminal/blob/5fa853e82a1abffe7d3b15e67a7cf7fe1fcf07e0/docs/portfolio-management.md#L62-L94) 的設計做法。Repo 為 [MIT](https://github.com/ricky5932TW/market-terminal/blob/5fa853e82a1abffe7d3b15e67a7cf7fe1fcf07e0/LICENSE)，行情、套件與模型權重的授權另核。
+- 靜態查核發現評估必跑的統計基準引用該版本欠缺的 `workers.stat_worker`，行情有離線種子備援，分位數集合也須另做覆蓋率校準。保留評估方法，既有 TOP10new 收據為成績的唯一驗證入口。排除 `server.py`、QuantGlass Gateway／Worker、DuckDB／JSON 帳本、直接行情代理、合成行情及依連接埠清理程序的做法。完整候選與依賴見 [§7.1](#71-獨立研究與產品候選排序)。
 
 ### TALIB-01 — P1 indicator-provider / correctness donor
 
@@ -1146,6 +1174,7 @@ B0／C0：
 - Phase 1 各自只交四份文件。
 - 不在每個小發現重審。
 - BC-CP1已完成；B0-P2 admission已裁決NO-GO。Research Spine目前沒有active execution frontier。
+- 新一輪獨立研究與產品候選依 [§7.1](#71-獨立研究與產品候選排序) 排列，首個候選 `MT-EVIDENCE` 限唯讀缺口盤點，後續實作依各卡准入。
 - TALIB-01 只是 P1 donor registration；未經 Owner 後續明確 admission 不得施工，也不得擴大 Research Matrix。
 - ME-D1 第一個 bounded finalized Daily Close slice 已完成本機非 production acceptance；provider rollout、資料遷移與完整 Market Evidence runtime 仍需後續獨立 admission。
 - RADAR-01 P1-A、P1-B finalized-Daily read-only scanner、P1-C rebuildable SignalOccurrence/no-rank Radar projection 與 P1-D historical statistics/relevant base-rate projection 已完成本機 acceptance。四個初始 signals 仍維持 `CONTRACT_ONLY`，default eligible/statistics 均為 0；P1-D 的 516,169-row replay 只使用 validation-only clones，為 `NOT_OOS / NOT_SEALED / NO_ELIGIBILITY_OR_RANKING_AUTHORITY`。P1-E 仍不得施工，也不得藉 Radar 需求擴市場資料範圍。
