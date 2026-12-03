@@ -212,7 +212,7 @@
     "external-review": {
       "launch_verified": false,
       "verification_basis": "2026-08-03 source 確認正式模式會送 ChatGPT/Gemini browser/API；既有 API dry-run 只產生 fixture raw，不具代表性。卡片禁止 provider 寫入，未執行，維持 NO-GO / EXTERNAL_AUTHORITY_REQUIRED。",
-      "meter_paths": ["logs", "artifacts/external_review", "artifacts/autonomous_research", "artifacts/weekend_training", "artifacts/harness_status", "artifacts/research_map"],
+      "meter_paths": ["logs", "artifacts/external_review", "artifacts/host_runner", "artifacts/autonomous_research", "artifacts/weekend_training", "artifacts/harness_status", "artifacts/research_map"],
       "registered_write_paths": ["logs", "artifacts"],
       "cleanup_rule_ids": ["runtime_workspace", "storage_receipts", "logs", "log_errors", "external_review_outputs", "research_snapshots", "autonomous_run_dirs", "harness_status", "weekend_replay_runs"],
       "max_bytes": 2684354560,

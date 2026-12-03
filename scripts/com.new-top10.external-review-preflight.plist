@@ -28,6 +28,12 @@
     <key>StandardErrorPath</key>
     <string>/dev/null</string>
 
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TOP10_EXTERNAL_REVIEW_PROVIDER_MODE</key>
+        <string>api</string>
+    </dict>
+
     <key>RunAtLoad</key>
     <false/>
 </dict>

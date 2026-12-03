@@ -97,6 +97,17 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if args.provider_mode == "api" and not (args.dry_run_provider_api or args.skip_provider_submit):
+        from external_review_api_provider import api_credential
+
+        try:
+            missing = [provider for provider in (args.provider or PROVIDERS) if not api_credential(provider)]
+        except OSError:
+            print("EXTERNAL_REVIEW_API_CREDENTIALS_UNREADABLE", file=sys.stderr)
+            return 1
+        if missing:
+            print(f"EXTERNAL_REVIEW_API_CREDENTIALS_MISSING providers={','.join(missing)}", file=sys.stderr)
+            return 1
     artifacts_dir = resolve_project_path(args.artifacts_dir)
     automation_status = read_json_if_exists(artifacts_dir / "automation_status.json")
     run_date = args.date or str(automation_status.get("run_date") or datetime.now().date().isoformat())

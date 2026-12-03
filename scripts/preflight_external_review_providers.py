@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,10 +23,12 @@ PROVIDERS = ("chatgpt", "gemini")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Preflight external review browser providers without sending packet.")
+    parser = argparse.ArgumentParser(description="Preflight external review providers without sending a packet.")
     parser.add_argument("--date", default=datetime.now().date().isoformat())
     parser.add_argument("--provider", action="append", choices=PROVIDERS)
     parser.add_argument("--output", default=None)
+    parser.add_argument("--provider-mode", choices=("browser", "api"),
+                        default=os.environ.get("TOP10_EXTERNAL_REVIEW_PROVIDER_MODE", "browser"))
     return parser.parse_args(argv)
 
 
@@ -39,7 +42,16 @@ def main(argv: list[str] | None = None) -> int:
             if provider == "chatgpt"
             else "bash scripts/review_gemini_chrome.sh --date {date} --packet {packet}"
         )
-        result = run_provider_preflight(provider=provider, command_template=template)
+        if args.provider_mode == "api":
+            from external_review_api_provider import api_credential
+
+            try:
+                reason = None if api_credential(provider) else "api_credential_missing"
+            except OSError:
+                reason = "api_credentials_unreadable"
+            result = {"status": "FAILED" if reason else "OK", "reason": reason, "phase": "credential_presence"}
+        else:
+            result = run_provider_preflight(provider=provider, command_template=template)
         checks.append(normalize_provider_check(provider, result))
 
     blocked = [row for row in checks if row.get("status") != "PASS"]
@@ -47,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         "schema_version": "external-review-provider-preflight.v2",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "date": args.date,
+        "provider_mode": args.provider_mode,
         "mode": "probe_only",
         "review_packet_sent": False,
         "status": "PASS" if not blocked else "BLOCKED",
@@ -82,7 +95,9 @@ def normalize_provider_check(provider: str, result: dict[str, Any]) -> dict[str,
         else {
             "code": blocker_code,
             "kind": classify_blocker(blocker_code, str(result.get("stderr_tail") or "")),
-            "manual_action_required": blocker_code in {"session_expired", "composer_missing"},
+            "manual_action_required": blocker_code in {
+                "session_expired", "composer_missing", "api_credential_missing", "api_credentials_unreadable",
+            },
         },
         "evidence": {
             "command": result.get("command"),
@@ -103,6 +118,8 @@ def normalize_provider_check(provider: str, result: dict[str, Any]) -> dict[str,
 def classify_blocker(code: str, stderr_tail: str) -> str:
     """保留 authority/runtime 與 provider readiness 的差異，避免泛化為 crash。"""
 
+    if code in {"api_credential_missing", "api_credentials_unreadable"}:
+        return "api_credential"
     lowered = stderr_tail.lower()
     if "not authorized" in lowered or "not permitted" in lowered:
         return "runtime_authority"

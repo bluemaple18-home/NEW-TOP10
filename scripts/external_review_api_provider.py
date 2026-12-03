@@ -12,14 +12,18 @@ import json
 import os
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from rewrite_clawd_publish_message_llm import DEFAULT_ENV_FILE, load_env_file, split_values
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "external-review.v1"
+MAX_REVIEW_OUTPUT_TOKENS = 8192
 PROVIDERS = ("chatgpt", "gemini")
 
 
@@ -65,13 +69,19 @@ def main() -> int:
         if args.dry_run:
             output_text = json.dumps(build_dry_run_review(args.provider, args.date, packet), ensure_ascii=False, indent=2)
             full_response = {"dry_run": True, "output_text": output_text}
-        elif args.provider == "chatgpt":
-            output_text, full_response = call_openai(args.date, packet)
+            write_json(full_response_path, full_response)
         else:
-            output_text, full_response = call_gemini(args.date, packet)
+            providers = {
+                "chatgpt": (call_openai, extract_openai_output_text),
+                "gemini": (call_gemini, extract_gemini_output_text),
+            }
+            call, extract = providers[args.provider]
+            full_response = call(args.date, packet)
+            # 已收到的 API 回覆先保全，解析失敗時可以核對原件。
+            write_json(full_response_path, full_response)
+            output_text = extract(full_response)
 
         raw_path.write_text(output_text.strip() + "\n", encoding="utf-8")
-        write_json(full_response_path, full_response)
         status.update(
             {
                 "ok": True,
@@ -95,8 +105,19 @@ def main() -> int:
         return 1
 
 
-def call_openai(review_date: str, packet: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+def api_credential(provider: str) -> str:
+    """沿用 Daily 維護的本機憑證檔，只讀取呼叫對應 provider 所需的欄位。"""
+    env_file = os.environ.get("TOP10_LLM_REWRITE_ENV_FILE") or str(DEFAULT_ENV_FILE)
+    if provider == "chatgpt":
+        return (os.environ.get("OPENAI_API_KEY") or load_env_file(Path(env_file).expanduser()).get("OPENAI_API_KEY") or "").strip()
+    values = {**load_env_file(Path(env_file).expanduser()), **os.environ}
+    explicit = values.get("GEMINI_API_KEY", "").strip() or values.get("GOOGLE_API_KEY", "").strip()
+    shared_keys = split_values(values.get("GEMINI_API_KEYS", ""))
+    return explicit or (shared_keys[0] if shared_keys else "")
+
+
+def call_openai(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
+    api_key = api_credential("chatgpt")
     if not api_key:
         raise RuntimeError("OPENAI_API_KEY missing")
     model = os.environ.get("TOP10_OPENAI_REVIEW_MODEL", "gpt-4.1-mini").strip()
@@ -104,11 +125,12 @@ def call_openai(review_date: str, packet: dict[str, Any]) -> tuple[str, dict[str
         "model": model,
         "instructions": reviewer_instructions("chatgpt", review_date),
         "input": review_input(packet),
+        "max_output_tokens": MAX_REVIEW_OUTPUT_TOKENS,
         "text": {
             "format": {
                 "type": "json_schema",
                 "name": "external_review_v1",
-                "schema": external_review_json_schema(),
+                "schema": external_review_json_schema(packet),
                 "strict": True,
             }
         },
@@ -118,29 +140,29 @@ def call_openai(review_date: str, packet: dict[str, Any]) -> tuple[str, dict[str
         payload,
         headers={"Authorization": f"Bearer {api_key}"},
     )
-    return extract_openai_output_text(response), response
+    return response
 
 
-def call_gemini(review_date: str, packet: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip() or os.environ.get("GOOGLE_API_KEY", "").strip()
+def call_gemini(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
+    api_key = api_credential("gemini")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY or GOOGLE_API_KEY missing")
     model = os.environ.get("TOP10_GEMINI_REVIEW_MODEL", "gemini-3.5-flash").strip()
     payload = {
-        "model": model,
-        "input": reviewer_instructions("gemini", review_date) + "\n\n" + review_input(packet),
-        "response_format": {
-            "type": "text",
-            "mime_type": "application/json",
-            "schema": external_review_json_schema(),
+        "systemInstruction": {"parts": [{"text": reviewer_instructions("gemini", review_date)}]},
+        "contents": [{"role": "user", "parts": [{"text": review_input(packet)}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseJsonSchema": external_review_json_schema(packet),
+            "maxOutputTokens": MAX_REVIEW_OUTPUT_TOKENS,
         },
     }
-    response = post_json(
-        "https://generativelanguage.googleapis.com/v1beta/interactions",
+    model_path = urllib.parse.quote(model, safe="")
+    return post_json(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model_path}:generateContent",
         payload,
         headers={"x-goog-api-key": api_key},
     )
-    return extract_gemini_output_text(response), response
 
 
 def post_json(url: str, payload: dict[str, Any], *, headers: dict[str, str]) -> dict[str, Any]:
@@ -155,8 +177,7 @@ def post_json(url: str, payload: dict[str, Any], *, headers: dict[str, str]) -> 
         with urllib.request.urlopen(request, timeout=int(os.environ.get("TOP10_EXTERNAL_REVIEW_API_TIMEOUT", "90"))) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"api_http_error status={exc.code} body={detail[:1200]}") from exc
+        raise RuntimeError(f"api_http_error status={exc.code}") from exc
 
 
 def extract_openai_output_text(response: dict[str, Any]) -> str:
@@ -199,6 +220,9 @@ def reviewer_instructions(provider: str, review_date: str) -> str:
         "你是一位專業台股操盤手。你不知道也不需要知道系統演算法。"
         "請只根據推薦名單、公開市場資訊、盤面邏輯、族群資金流與風險控管角度做事後檢討。"
         "禁止要求或推測內部演算法、權重、feature engineering、訓練資料結構、模型程式碼或任何未公開策略參數。"
+        "grounding_proof 請引用至少三個封包代號、兩筆不同股票的原始名次，以及原始收盤價或產業。"
+        "每檔 per_stock_commentary 以至少三十字說明判斷，cites_input_attr 填該檔封包的 rank=N。"
+        "只根據本日封包與可核對資料提出研究假設。"
         f"請輸出單一 JSON object，必須符合 external-review.v1；provider={provider}，review_date={review_date}，market=TW。"
     )
 
@@ -309,7 +333,22 @@ def build_dry_run_review(provider: str, review_date: str, packet: dict[str, Any]
     return review
 
 
-def external_review_json_schema() -> dict[str, Any]:
+def external_review_json_schema(packet: dict[str, Any]) -> dict[str, Any]:
+    rows = list_value(packet.get("recommendations"))
+    stock_ids = [str(row["stock_id"]) for row in rows]
+    stock_id = {"type": "string", "enum": stock_ids}
+    close_ids = [str(row["stock_id"]) for row in rows if type(row.get("close")) in {int, float}]
+    if close_ids:
+        witness = {"cited_close": closed_object({
+            "stock_id": {"type": "string", "enum": close_ids}, "close": {"type": "number"},
+        })}
+    else:
+        industry_ids = [str(row["stock_id"]) for row in rows if object_value(row.get("reference")).get("industry_name")]
+        if not industry_ids:
+            raise ValueError("review packet 缺可引用的收盤價與產業")
+        witness = {"cited_industry": closed_object({
+            "stock_id": {"type": "string", "enum": industry_ids}, "industry": {"type": "string"},
+        })}
     return {
         "type": "object",
         "additionalProperties": False,
@@ -326,12 +365,15 @@ def external_review_json_schema() -> dict[str, Any]:
             "tomorrow_watch",
             "research_hypotheses",
             "safety",
+            "grounding_proof",
+            "per_stock_commentary",
+            "structured_opinion",
         ],
         "properties": {
-            "schema_version": {"type": "string", "const": SCHEMA_VERSION},
+            "schema_version": {"type": "string", "enum": [SCHEMA_VERSION]},
             "provider": {"type": "string", "enum": list(PROVIDERS)},
             "review_date": {"type": "string"},
-            "market": {"type": "string", "const": "TW"},
+            "market": {"type": "string", "enum": ["TW"]},
             "overall": {
                 "type": "object",
                 "additionalProperties": False,
@@ -405,6 +447,32 @@ def external_review_json_schema() -> dict[str, Any]:
                     },
                 },
             },
+            "grounding_proof": closed_object({
+                "cited_stock_ids": {"type": "array", "items": stock_id},
+                "cited_rank": {"type": "array", "items": closed_object({
+                    "stock_id": stock_id, "rank": {"type": "integer"},
+                })},
+                **witness,
+            }),
+            "per_stock_commentary": closed_object({
+                symbol: closed_object({
+                    "assessment": {"type": "string"},
+                    "cites_input_attr": {"type": "string", "enum": [f"rank={row['rank']}"]},
+                })
+                for symbol, row in zip(stock_ids, rows)
+            }),
+            "structured_opinion": closed_object({
+                "agreement_with_top3": {"type": "boolean"},
+                "concerns": {"type": "array", "items": closed_object({
+                    "stock_id": stock_id,
+                    "concern_type": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["low", "med", "high"]},
+                })},
+                "divergent_picks": {"type": "array", "items": closed_object({
+                    "stock_id": stock_id,
+                    "direction": {"type": "string", "enum": ["pass", "caution", "strong"]},
+                })},
+            }),
             "safety": {
                 "type": "object",
                 "additionalProperties": False,
@@ -417,6 +485,10 @@ def external_review_json_schema() -> dict[str, Any]:
             },
         },
     }
+
+
+def closed_object(properties: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "object", "required": list(properties), "properties": properties, "additionalProperties": False}
 
 
 def string_list_object_schema(keys: list[str]) -> dict[str, Any]:

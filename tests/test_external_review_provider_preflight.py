@@ -134,6 +134,24 @@ class ExternalReviewProviderPreflightTest(unittest.TestCase):
         self.assertEqual("PASS", payload["status"])
         self.assertEqual(["PASS", "PASS"], [row["status"] for row in payload["checks"]])
 
+    def test_api_preflight_only_reports_credential_presence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "api-preflight.json"
+            with (
+                patch("external_review_api_provider.api_credential",
+                      side_effect=lambda provider: "fixture-secret" if provider == "gemini" else ""),
+                patch.object(preflight, "run_provider_preflight") as browser,
+            ):
+                result = preflight.main(["--provider-mode", "api", "--output", str(output)])
+                self.assertEqual(1, result)
+                browser.assert_not_called()
+            raw = output.read_text()
+            self.assertNotIn("fixture-secret", raw)
+            result = json.loads(raw)
+            self.assertEqual("api", result["provider_mode"])
+            self.assertEqual(["chatgpt"], result["summary"]["blocked_providers"])
+            self.assertFalse(result["review_packet_sent"])
+
     def test_probe_command_removes_packet_arguments_before_calling_adapter(self) -> None:
         command = provider_probe_command(
             "bash scripts/review_chatgpt_chrome.sh --date {date} --packet {packet}"

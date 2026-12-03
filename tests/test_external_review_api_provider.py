@@ -1,20 +1,72 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+from scripts import external_review_api_provider as api
 from scripts.external_review_api_provider import build_dry_run_review
 from scripts.normalize_external_review_response import normalize_payload
 from scripts.verify_external_review_contract import validate
+from scripts import run_external_review_host_runner as host
 from scripts.run_external_review_host_runner import run_provider
 
 
 class ExternalReviewApiProviderTest(unittest.TestCase):
+    def test_keys_reuse_existing_local_review_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy_review.env"
+            path.write_text("OPENAI_API_KEY=fixture-openai\nGEMINI_API_KEYS=fixture-gemini,fixture-other\n")
+            with patch.dict(os.environ, {"TOP10_LLM_REWRITE_ENV_FILE": str(path)}, clear=True):
+                self.assertEqual("fixture-openai", api.api_credential("chatgpt"))
+                self.assertEqual("fixture-gemini", api.api_credential("gemini"))
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "fixture-override"}):
+                    self.assertEqual("fixture-override", api.api_credential("gemini"))
+
+    def test_api_schema_requires_fields_checked_by_normalizer(self) -> None:
+        packet = sample_packet()
+        schema = api.external_review_json_schema(packet)
+        self.assertTrue({"grounding_proof", "per_stock_commentary", "structured_opinion"} <= set(schema["required"]))
+        self.assertIn("cited_close", schema["properties"]["grounding_proof"]["required"])
+        commentary = schema["properties"]["per_stock_commentary"]
+        self.assertEqual([str(row["stock_id"]) for row in packet["recommendations"]], commentary["required"])
+        for row in packet["recommendations"]:
+            symbol = str(row["stock_id"])
+            self.assertEqual([f"rank={row['rank']}"],
+                             commentary["properties"][symbol]["properties"]["cites_input_attr"]["enum"])
+
+    def test_gemini_uses_supported_generate_content_with_full_schema(self) -> None:
+        with (
+            patch.object(api, "api_credential", return_value="fixture-secret"),
+            patch.object(api, "post_json", return_value={"candidates": []}) as request,
+        ):
+            api.call_gemini("2026-12-03", sample_packet())
+        url, payload = request.call_args.args
+        self.assertTrue(url.endswith("/gemini-3.5-flash:generateContent"))
+        config = payload["generationConfig"]
+        self.assertEqual("application/json", config["responseMimeType"])
+        self.assertIn("grounding_proof", config["responseJsonSchema"]["required"])
+
+    def test_paid_run_does_not_create_host_attempt_if_either_key_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["run_external_review_host_runner", "--date", "2026-12-03",
+                    "--artifacts-dir", tmp, "--provider-mode", "api"]
+            with (
+                patch.object(sys, "argv", args),
+                patch("external_review_api_provider.api_credential",
+                      side_effect=lambda provider: "fixture-gemini" if provider == "gemini" else ""),
+                patch.object(host, "run_command") as run,
+            ):
+                self.assertEqual(1, host.main())
+                run.assert_not_called()
+            self.assertFalse((Path(tmp) / "host_runner").exists())
+
     def test_dry_run_review_matches_external_review_contract(self) -> None:
         packet = sample_packet()
         payload = build_dry_run_review("chatgpt", "2026-11-23", packet)
