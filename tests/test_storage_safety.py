@@ -2512,6 +2512,7 @@ class StorageSafetyRegressionTest(unittest.TestCase):
                 (),
                 [
                     sys.executable,
+                    "-I",  # 隔離受管測試hook；child僅用stdlib與本root。
                     "-c",
                     "import signal,sys,time; from pathlib import Path; "
                     "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
@@ -2547,13 +2548,13 @@ class StorageSafetyRegressionTest(unittest.TestCase):
             self.assertEqual(len(live_completions), 3)
             self.assertEqual(len(completion_gaps), 2)
             self.assertTrue(all(gap <= 60 for gap in completion_gaps))
-            self.assertAlmostEqual(completion_gaps[0], 57.005)
-            self.assertAlmostEqual(completion_gaps[1], 57.0)
+            self.assertAlmostEqual(completion_gaps[0], 28.005)
+            self.assertAlmostEqual(completion_gaps[1], 28.0)
             self.assertEqual(len(waits), 3)
             self.assertTrue(all(timeout > 0 for timeout in waits))
-            self.assertAlmostEqual(waits[0], 56.8)
-            self.assertAlmostEqual(waits[1], 56.795)
-            self.assertAlmostEqual(waits[2], 56.795)
+            self.assertAlmostEqual(waits[0], 27.8)
+            self.assertAlmostEqual(waits[1], 27.795)
+            self.assertAlmostEqual(waits[2], 27.795)
 
     def test_live_sampling_handles_recorded_fog_probe_latency_spike(self) -> None:
         """重播 2026-09-08 production 10.34 秒 probe；硬上限仍為 60 秒。"""
@@ -2667,7 +2668,8 @@ class StorageSafetyRegressionTest(unittest.TestCase):
                 process: subprocess.Popen[bytes], timeout: float
             ) -> None:
                 waits.append(timeout)
-                clock.advance(timeout + 3.005)
+                # 28秒目標後再遲到32.005秒，真正跨過原60秒完成上限。
+                clock.advance(timeout + 32.005)
                 raise subprocess.TimeoutExpired(process.args, timeout)
 
             policy = fixture_job_policy(sample_interval_seconds=60)
@@ -2712,7 +2714,7 @@ class StorageSafetyRegressionTest(unittest.TestCase):
             self.assertAlmostEqual(completion_gap, 60.005)
             self.assertEqual(len(waits), 1)
             self.assertGreater(waits[0], 0)
-            self.assertAlmostEqual(waits[0], 56.8)
+            self.assertAlmostEqual(waits[0], 27.8)
             self.assertEqual(denial["reasons"], ["LIVE_SAMPLE_CADENCE_EXCEEDED"])
             self.assertFalse(denial["automatic_clear_allowed"])
             self.assertIsNotNone(target_pid)

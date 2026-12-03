@@ -4,9 +4,11 @@
 set -uo pipefail
 
 # 單一 opt-in 契約會傳給 runner 與所有子程序；不等同 dry-run。
+STORAGE_GUARD_DEDUP=0
 for arg in "$@"; do
   case "$arg" in
     --backfill) export TOP10_BACKFILL=1 ;;
+    --storage-guard-dedup) STORAGE_GUARD_DEDUP=1 ;;
     *) echo "不支援參數: $arg" >&2; exit 64 ;;
   esac
 done
@@ -27,6 +29,11 @@ if [ ! -x "$PYTHON_BIN" ]; then
   PYTHON_BIN="python3"
 fi
 "$PYTHON_BIN" "$PROJECT_DIR/scripts/daily_publish_lock.py" --verify "$PROJECT_DIR/logs/daily_publish.lock" || exit 75
+# 76 只由已核實的前置去重分支發出。後續 ETL、sender 或 ops 的同碼失敗不得被 guard 接受。
+DEDUP_CONFIRMED=0
+if [ "$STORAGE_GUARD_DEDUP" -eq 1 ]; then
+  trap 'if [ "$?" -eq 76 ] && [ "$DEDUP_CONFIRMED" -ne 1 ]; then exit 1; fi' EXIT
+fi
 LOG_DIR="$PROJECT_DIR/logs"
 LOG_FILE="$LOG_DIR/daily_publish_$(date +%Y%m%d).log"
 
@@ -101,12 +108,21 @@ if [ "${TOP10_BACKFILL:-0}" = "1" ] && [ "$PREVIOUS_SEND_STATE" != "UNPROTECTED"
 fi
 if [ "$PREVIOUS_SEND_STATE" = "CONFIRMED" ]; then
   MESSAGE_FILE="$PROJECT_DIR/artifacts/clawd_publish_message_${RUN_DATE}.md"
+  RECOVERY_ARGS=()
+  if [ "$STORAGE_GUARD_DEDUP" -eq 1 ]; then
+    RECOVERY_ARGS+=(--storage-guard-dedup)
+  fi
   set +e
   "$PYTHON_BIN" scripts/record_top10_publish_event.py \
     --run-date "$RUN_DATE" --status ok --message "$MESSAGE_FILE" \
-    --recover-confirmed-send >> "$LOG_FILE" 2>&1
+    --recover-confirmed-send ${RECOVERY_ARGS[@]+"${RECOVERY_ARGS[@]}"} >> "$LOG_FILE" 2>&1
   RECOVERY_EXIT_CODE=$?
   set -e
+  if [ "$STORAGE_GUARD_DEDUP" -eq 1 ] && [ "$RECOVERY_EXIT_CODE" -eq 76 ]; then
+    echo "同日送達收據與事件已核實，本次不重建或重送 Daily。" | tee -a "$LOG_FILE"
+    DEDUP_CONFIRMED=1
+    exit 76
+  fi
   if [ "$RECOVERY_EXIT_CODE" -eq 0 ]; then
     send_ops_report || true
   fi

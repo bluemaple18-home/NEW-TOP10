@@ -36,6 +36,22 @@ from validate_runtime_checkout import RuntimeCheckoutError, validate_runtime_che
 SCHEMA_VERSION = "top10.automation-runtime-activation.v1"
 MAX_RECORDED_SIGNALS = 2
 SAME_ROOT_RECOVERABLE_REASONS = ["EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED"]
+# 僅限本事故；不把 cadence 加入通用可恢復 reason。
+DAILY_CADENCE_RECOVERY_ROOT = Path("/Volumes/VibeCode/Development/TOP10-Runtimes/TOP10-runtime-automation-bbd32b4")
+DAILY_CADENCE_RECOVERY_INVOCATION = "daily-20261126T104633Z-17932"
+DAILY_CADENCE_RECOVERY_MARKER_SHA256 = "bb3da87e710e1a97942893682c5395a9bdec389849ec31d25a083365102d9dd9"
+DAILY_CADENCE_RECOVERY_ARCHIVE_SHA256 = "7a6422bc9ae1fc81d8dae509da3824ac9ff26f33d5151a09bed4ea3c11cbfbd6"
+DAILY_CADENCE_REPAIR_GUARD_SHA256 = "edd3a96ebe331c763d91a3ccb21b83960c4500dc832f9df5cdfb3a700566fa20"
+# 12/1 的去重停損只可在同一故障 root，用這批已審檔案恢復。
+DAILY_DEDUP_RECOVERY_ROOT = DAILY_CADENCE_RECOVERY_ROOT
+DAILY_DEDUP_RECOVERY_INVOCATION = "daily-20261201T120505Z-96391"
+DAILY_DEDUP_RECOVERY_MARKER_SHA256 = "195b27494337fbbba962364c46b562f4e01a91b8297378c4ad4680e0b26185f3"
+DAILY_DEDUP_RECOVERY_ARCHIVE_SHA256 = "c0bc90d4079a12f6569cf214fb58d9f1516232763480e84a3351306455ab1045"
+DAILY_DEDUP_REPAIR_SHA256 = {
+    "app/storage_safety.py": "2bfa3fb0e4d52c6463529931f5e8477f1ae4504fe8d5766ea57b704ec0371203",
+    "scripts/run_daily_publish.sh": "a9b7bccff992d0d9033f47712a2114026df33ea846f3af829924c783365519e2",
+    "scripts/record_top10_publish_event.py": "30110220a74f1ac9ac7ef413a49eae5167d2c84a09d6f539c0bd625b3b154468",
+}
 LEGACY_DEFAULT_TARGET_JOBS = (
     "daily",
     "external-review-preflight",
@@ -163,6 +179,9 @@ class ActivationTransaction:
         allow_enabled_unloaded_target_activation: bool = False,
         previous_commit: str | None = None,
         allow_same_root_daily_denial_recovery: bool = False,
+        cadence_recovery_reviewed_commit: str | None = None,
+        cadence_recovery_core_gate_sha256: str | None = None,
+        allow_exact_daily_dedup_recovery: bool = False,
     ) -> None:
         requested_jobs = (
             LEGACY_DEFAULT_TARGET_JOBS
@@ -208,6 +227,22 @@ class ActivationTransaction:
         self.expected_old_root = expected_old_root.resolve()
         self.receipt_path = receipt_path.resolve()
         self.allow_same_root_daily_denial_recovery = allow_same_root_daily_denial_recovery
+        self.cadence_recovery_reviewed_commit = cadence_recovery_reviewed_commit
+        self.cadence_recovery_core_gate_sha256 = cadence_recovery_core_gate_sha256
+        self.allow_exact_daily_dedup_recovery = allow_exact_daily_dedup_recovery
+        if allow_exact_daily_dedup_recovery and (
+            not allow_same_root_daily_denial_recovery
+            or cadence_recovery_reviewed_commit is not None
+            or cadence_recovery_core_gate_sha256 is not None
+            or self.runtime_root != DAILY_DEDUP_RECOVERY_ROOT
+        ):
+            raise ActivationError("12/1 去重恢復僅允許原 same-root 恢復入口與指定 runtime")
+        if cadence_recovery_reviewed_commit is not None or cadence_recovery_core_gate_sha256 is not None:
+            if (not allow_same_root_daily_denial_recovery
+                    or not re.fullmatch(r"[0-9a-f]{40}", cadence_recovery_reviewed_commit or "")
+                    or cadence_recovery_reviewed_commit != accepted_commit
+                    or not re.fullmatch(r"[0-9a-f]{64}", cadence_recovery_core_gate_sha256 or "")):
+                raise ActivationError("cadence recovery 須同時明示已審完整 commit 與 Core gate SHA，且沿原恢復入口")
         self.recovery_evidence: dict = {}
         self._recovery_parents: dict[Path, tuple[int, int]] = {}
         self._recovery_clear_armed = False
@@ -566,8 +601,11 @@ class ActivationTransaction:
     def _finish_source_transition(self) -> None:
         errors = []
         try:
-            self._cleanup_staging()
+            cleanup_error_index = len(self.rollback_errors)
+            self._cleanup_staging(record_errors=True)
             self._release_all_denial_locks()
+            if len(self.rollback_errors) > cleanup_error_index:
+                raise ActivationError("; ".join(self.rollback_errors[cleanup_error_index:]))
             for identity, handle in tuple(self._source_locks.items()):
                 handle.close()
                 del self._source_locks[identity]
@@ -1342,6 +1380,69 @@ class ActivationTransaction:
                 raise ActivationError("recovery evidence 讀取中漂移")
             return raw, identity
 
+    def _validate_cadence_repair_source(self, job: JobState) -> None:
+        """驗已部署 source 的實體 bytes 與 commit；參數是審查 pin，不是外部 PASS。"""
+        validate_runtime_checkout(self.source_root, self.runtime_root, self.cadence_recovery_reviewed_commit)
+        guard_raw, guard_identity = self._read_recovery_file(self.runtime_root / "app/storage_safety.py")
+        if sha256_bytes(guard_raw) != DAILY_CADENCE_REPAIR_GUARD_SHA256:
+            raise ActivationError("cadence recovery 尚未部署精確修復 guard")
+        env = plistlib.loads(job.old_bytes).get("EnvironmentVariables", {})
+        core = Path(env.get("AI_CORE_DIR", ""))
+        gate = core / "scripts/runtime_cache_capacity_gate.py"
+        if not core.is_absolute() or gate.resolve(strict=True) != gate:
+            raise ActivationError("cadence recovery Core source 路徑不明或 symlink")
+        fd = os.open(gate, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024**2:
+                raise ActivationError("cadence recovery Core gate 必須為有界普通檔")
+            raw = handle.read(4 * 1024**2 + 1)
+        final = gate.lstat()
+        if (len(raw) > 4 * 1024**2 or (info.st_dev, info.st_ino) != (final.st_dev, final.st_ino)
+                or sha256_bytes(raw) != self.cadence_recovery_core_gate_sha256):
+            raise ActivationError("cadence recovery Core gate source 漂移")
+        source = {"reviewed_commit": self.cadence_recovery_reviewed_commit,
+                  "guard_sha256": sha256_bytes(guard_raw), "guard_identity": guard_identity,
+                  "core_gate_path": str(gate), "core_gate_sha256": sha256_bytes(raw),
+                  "core_gate_identity": (info.st_dev, info.st_ino)}
+        if self.recovery_evidence.setdefault("cadence_repair_source", source) != source:
+            raise ActivationError("cadence recovery 已審 source 身分漂移")
+
+    def _validate_recovery_lock(self, job: JobState) -> None:
+        lock = self.runtime_root / "logs/storage_safety/daily.lock"
+        self._recovery_path(lock)
+        held = os.fstat(self._denial_lock_handles[job.guard_name].fileno())
+        expected = self.recovery_evidence["lock_identity"]
+        if (held.st_dev, held.st_ino) != expected or self._path_identity(lock) != expected:
+            raise ActivationError("same-root recovery guard lock 漂移")
+
+    def _validate_special_recovery_source(self, job: JobState) -> None:
+        if self.cadence_recovery_reviewed_commit is not None:
+            self._validate_cadence_repair_source(job)
+        if not self.allow_exact_daily_dedup_recovery:
+            return
+        self._validate_recovery_lock(job)
+        lock = self.runtime_root / "logs/storage_safety/daily.lock"
+        with lock.open("rb") as observer:
+            info = os.fstat(observer.fileno())
+            if (info.st_dev, info.st_ino) != self.recovery_evidence["lock_identity"]:
+                raise ActivationError("去重恢復 guard lock 讀回身分漂移")
+            try:
+                fcntl.flock(observer.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise ActivationError("去重恢復 guard lock 已失去排他保護")
+        validate_runtime_checkout(self.source_root, self.runtime_root, self.accepted_commit)
+        repair_files = {}
+        for relative, expected in DAILY_DEDUP_REPAIR_SHA256.items():
+            contents, identity = self._read_recovery_file(self.runtime_root / relative)
+            if sha256_bytes(contents) != expected:
+                raise ActivationError(f"12/1 去重修復檔尚未部署或已漂移: {relative}")
+            repair_files[relative] = {"sha256": expected, "identity": identity}
+        if self.recovery_evidence.setdefault("daily_dedup_repair_files", repair_files) != repair_files:
+            raise ActivationError("12/1 去重修復檔身分漂移")
+
     def _validate_recovery(self, job: JobState) -> tuple[Path, bytes]:
         """每次清除前驗同一 root／鎖／原 marker／STOPPED PG；不接受 shell PASS。"""
         from app.storage_safety import (
@@ -1354,33 +1455,59 @@ class ActivationTransaction:
                 or self._path_identity(self.runtime_root) != evidence["root_identity"]
                 or job.installed_path.read_bytes() != job.old_bytes):
             raise ActivationError("same-root recovery root／actor 漂移")
-        lock = self.runtime_root / "logs/storage_safety/daily.lock"
-        self._recovery_path(lock)
-        held = os.fstat(self._denial_lock_handles[job.guard_name].fileno())
-        if (held.st_dev, held.st_ino) != evidence["lock_identity"] or self._path_identity(lock) != evidence["lock_identity"]:
-            raise ActivationError("same-root recovery guard lock 漂移")
+        self._validate_recovery_lock(job)
         marker = self._denial_path(self.runtime_root, "daily")
         raw, identity = self._read_recovery_file(marker)
         if identity != evidence["marker_identity"] or sha256_bytes(raw) != evidence["marker_sha256"]:
             raise ActivationError("same-root recovery marker inode／hash 漂移")
         denial = json.loads(raw)
+        reasons = SAME_ROOT_RECOVERABLE_REASONS
+        if self.allow_exact_daily_dedup_recovery:
+            if (sha256_bytes(raw) != DAILY_DEDUP_RECOVERY_MARKER_SHA256
+                    or denial.get("root_invocation_id") != DAILY_DEDUP_RECOVERY_INVOCATION
+                    or denial.get("root_receipt_path") != (
+                        f"logs/storage_safety/receipts/daily/{DAILY_DEDUP_RECOVERY_INVOCATION}.json")
+                    or denial.get("root_receipt_sha256") != DAILY_DEDUP_RECOVERY_ARCHIVE_SHA256):
+                raise ActivationError("12/1 去重恢復的 marker／invocation／archive 不符")
+            reasons = ["MISSING_VALID_LIVE_RESOURCE_SAMPLE"]
+        if self.cadence_recovery_reviewed_commit is not None:
+            if (self.runtime_root != DAILY_CADENCE_RECOVERY_ROOT
+                    or sha256_bytes(raw) != DAILY_CADENCE_RECOVERY_MARKER_SHA256
+                    or denial.get("root_invocation_id") != DAILY_CADENCE_RECOVERY_INVOCATION
+                    or denial.get("root_receipt_path") != (
+                        f"logs/storage_safety/receipts/daily/{DAILY_CADENCE_RECOVERY_INVOCATION}.json")
+                    or denial.get("root_receipt_sha256") != DAILY_CADENCE_RECOVERY_ARCHIVE_SHA256):
+                raise ActivationError("cadence recovery 非指定事故 marker／invocation／archive")
+            reasons = ["LIVE_SAMPLE_CADENCE_EXCEEDED"]
+        self._validate_special_recovery_source(job)
         if (denial.get("schema_version") != "top10-storage-restart-denied.v1"
                 or denial.get("job") != "daily" or denial.get("automatic_clear_allowed") is not False
-                or denial.get("reasons") != SAME_ROOT_RECOVERABLE_REASONS
+                or denial.get("reasons") != reasons
                 or denial.get("unknown_changed_paths") or denial.get("registered_unmetered_changed_paths")):
             raise ActivationError("same-root recovery 不允許此 denial／OWNER_HOLD")
         receipt_path = _marker_root_receipt_path(self.runtime_root, denial)
         if receipt_path is None:
             raise ActivationError("same-root recovery 缺 root receipt binding")
         receipt_raw, receipt_identity = self._read_recovery_file(receipt_path)
+        if (self.cadence_recovery_reviewed_commit is not None
+                and sha256_bytes(receipt_raw) != DAILY_CADENCE_RECOVERY_ARCHIVE_SHA256):
+            raise ActivationError("cadence recovery archive 實體 hash 不符")
         receipt = _receipt_matches_denial_marker(receipt_raw, denial)
         if (receipt is None or receipt.get("schema_version") != "top10-storage-guard-receipt.v1"
-                or receipt.get("reasons") != SAME_ROOT_RECOVERABLE_REASONS
+                or receipt.get("reasons") != reasons
                 or receipt.get("final_process_group_quiescent") is not True
                 or receipt.get("child_spawned") is not True or receipt.get("restart_denied") is not True
                 or not receipt.get("process_group_identity")
                 or ("root_receipt" in denial and denial["root_receipt"] != receipt)):
             raise ActivationError("same-root recovery STOPPED receipt 證據不足")
+        if self.allow_exact_daily_dedup_recovery and (
+            sha256_bytes(receipt_raw) != DAILY_DEDUP_RECOVERY_ARCHIVE_SHA256
+            or receipt.get("child_exit_code") != 2
+            or receipt.get("command") != ["/bin/bash", str(self.runtime_root / "scripts/run_daily_publish.sh")]
+            or not receipt.get("samples")
+            or any(sample.get("phase") == "live" for sample in receipt["samples"])
+        ):
+            raise ActivationError("12/1 去重恢復的原 Daily 子程序／量測證據不符")
         if evidence.get("receipt_identity", receipt_identity) != receipt_identity:
             raise ActivationError("same-root recovery root receipt inode 漂移")
         evidence.update(root_receipt_sha256=sha256_bytes(receipt_raw), receipt_identity=receipt_identity)
@@ -1445,13 +1572,19 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
         if sha256_file(backup) != job.old_denial_sha256 or sha256_file(receipt_backup) != sha256_bytes(receipt_raw):
             raise ActivationError("same-root recovery durable backup 驗證失敗")
         self._recovery_capacity_check(job)
+        captured = backup_dir / "daily.cleared-denial.json"
+        self.recovery_evidence["captured_marker"] = str(captured)
+        if not self.allow_exact_daily_dedup_recovery:
+            self._capture_recovery_denial(job)
+
+    def _capture_recovery_denial(self, job: JobState) -> None:
+        marker = self._denial_path(self.runtime_root, "daily")
+        captured = Path(self.recovery_evidence["captured_marker"])
         self.fault_hook("before_denial_clear", job.guard_name)
         self._validate_recovery(job)
         self._safe_point("before_same_root_denial_clear")
-        captured = backup_dir / "daily.cleared-denial.json"
         if os.path.lexists(captured):
             raise ActivationError("same-root recovery capture collision")
-        self.recovery_evidence["captured_marker"] = str(captured)
         self._recovery_clear_armed = True
         # 先原子接管名稱，再驗移入物；絕不以 check→unlink 刪到窄窗內的新 denial。
         os.rename(marker, captured)
@@ -1507,6 +1640,24 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
             return False
         self._fsync_parent_directory(marker)
         return True
+
+    def _unload_exact_daily_actor(self, job: JobState) -> None:
+        self._run([self.launchctl_bin, "bootout", self.domain, str(job.installed_path)])
+        loaded, running, _ = self._probe(job.label)
+        if loaded or running:
+            raise ActivationError("去重恢復的 Daily 仍已載入或執行")
+
+    def _protect_exact_daily_recovery(self, job: JobState) -> None:
+        if not self._recovery_clear_armed:
+            return
+        try:
+            if not self._restore_recovery_denial(job):
+                raise ActivationError("去重恢復回退無法驗證原 marker")
+            self._fsync_parent_directory(self._denial_path(self.runtime_root, "daily"))
+        except Exception:
+            # marker 無法證實已回復時先嘗試卸載；不讓首次 print 失敗跳過保護。
+            self._unload_exact_daily_actor(job)
+            raise
 
     def _release_denial_lock(self, job: JobState) -> None:
         handle = self._denial_lock_handles.get(job.guard_name)
@@ -1674,6 +1825,8 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
         self._safe_point(f"before_bootstrap:{job.guard_name}")
         self.fault_hook("before_bootstrap", job.guard_name)
         self._safe_point(f"before_bootstrap_mutation:{job.guard_name}")
+        # 在 fault hook 之後、每次 bootstrap syscall 前 fresh 驗精確 source／Core。
+        self._validate_special_recovery_source(job)
         # 與 bootout 相同：先登記 rollback obligation，再做外部 mutation。
         job.bootstrapped = True
         result = self._run(
@@ -1697,6 +1850,7 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
 
     def _verify_success(self) -> None:
         for job in self.jobs:
+            self._validate_special_recovery_source(job)
             if sha256_file(job.installed_path) != job.new_sha256:
                 raise ActivationError(f"installed plist hash drift after bootstrap: {job.label}")
             loaded, _, print_text = self._probe(job.label)
@@ -1708,6 +1862,10 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
                     raise ActivationError(
                         f"post-activation disabled state mismatch: {job.label}"
                     )
+            if self.allow_exact_daily_dedup_recovery:
+                # 重載及 signal 交還期間仍有原 marker。最後才在同一 guard lock 下接管。
+                self._validate_recovery(job)
+                continue
             old_marker = self._denial_path(job.old_root, job.old_storage_identity)
             current_old_hash = sha256_file(old_marker) if old_marker.is_file() else None
             if current_old_hash != (None if self.allow_same_root_daily_denial_recovery else job.old_denial_sha256):
@@ -1792,6 +1950,8 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
         if job.booted_out:
             loaded_now, _, _ = self._probe(job.label)
             if not loaded_now:
+                # 原 marker 已先補償；source 漂移時保持停止，不為 loaded prestate 載入未知程式。
+                self._validate_special_recovery_source(job)
                 result = self._run(
                     [self.launchctl_bin, "bootstrap", self.domain, str(job.installed_path)]
                 )
@@ -1910,12 +2070,16 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
                         )
 
     def _receipt_payload(self) -> dict[str, object]:
+        sealed_status = self.status
+        if self.status == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING":
+            # 封存後仍可能回退。沿既有 CLI 結果與 live 查驗契約裁決。
+            if self.previous_commit is not None:
+                sealed_status = "SOURCE_TRANSITION_FINALIZATION_PENDING"
+            elif self.allow_same_root_daily_denial_recovery:
+                sealed_status = "RECOVERY_ATTEMPTED_NOT_ACCEPTED"
         return {
             "schema_version": SCHEMA_VERSION,
-            # recovery 在 receipt rename 後仍可能因 fsync 失敗而補償；one-seal 不留假成功。
-            "status": ("RECOVERY_ATTEMPTED_NOT_ACCEPTED"
-                       if self.allow_same_root_daily_denial_recovery
-                       and self.status == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING" else self.status),
+            "status": sealed_status,
             "failure": self.failure,
             "source_root": str(self.source_root),
             "runtime_root": str(self.runtime_root),
@@ -2032,6 +2196,83 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
             if staged_receipt is not None and staged_receipt.exists():
                 staged_receipt.unlink()
 
+    def _finish_exact_daily_recovery(self, teardown_confirmed: bool, errors: list[str]) -> None:
+        job = self.jobs[0] if self.jobs else None
+
+        def protect() -> None:
+            if job is not None:
+                try:
+                    self._protect_exact_daily_recovery(job)
+                except Exception as exc:
+                    errors.append(f"daily denial restore: {type(exc).__name__}: {exc}")
+
+        if job is None or self.status != "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING" or not teardown_confirmed or errors:
+            self._release_exact_daily_lock(errors)
+            return
+
+        watched = (signal.SIGINT, signal.SIGTERM)
+        prior_mask = None
+        committed = False
+        try:
+            if not self._receipt_durable:
+                raise ActivationError("去重恢復收據尚未持久化")
+            if not all(callable(getattr(signal, name, None))
+                       for name in ("pthread_sigmask", "sigpending", "sigwait")):
+                raise ActivationError("去重恢復缺少訊號交接所需的原生接點")
+            self._recovery_capacity_check(job)
+            # 先在原 marker 還在時關閉原 handle。dup 共用同一個 flock，
+            # 原 handle 即使關閉後才報錯，guard 仍取不到鎖。
+            original = self._denial_lock_handles[job.guard_name]
+            duplicate = os.dup(original.fileno())
+            try:
+                self._denial_lock_handles[job.guard_name] = os.fdopen(duplicate, "rb")
+            except BaseException:
+                os.close(duplicate)
+                raise
+            original.close()
+            prior_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set(watched))
+            self._drain_pending_watched_signals(watched)
+            self._safe_point("before_daily_recovery_commit")
+            self._capture_recovery_denial(job)
+            self._validate_special_recovery_source(job)
+            self._drain_pending_watched_signals(watched)
+            self._safe_point("before_daily_guard_admission")
+            # 到這裡 marker 已持久接管，來源與鎖都已讀回，後續不得再要求回退。
+            committed = True
+        except BaseException as exc:
+            errors.append(f"daily recovery final pin: {type(exc).__name__}: {exc}")
+            protect()
+            if self._recovery_clear_armed:
+                try:
+                    self._validate_special_recovery_source(job)
+                except Exception:
+                    try:
+                        self._unload_exact_daily_actor(job)
+                    except Exception as unload_exc:
+                        errors.append(f"daily recovery unload: {type(unload_exc).__name__}: {unload_exc}")
+        finally:
+            release_errors: list[str] = []
+            try:
+                self._release_exact_daily_lock(release_errors)
+            finally:
+                if prior_mask is not None:
+                    try:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, prior_mask)
+                    except BaseException as exc:
+                        release_errors.append(f"daily recovery signal mask: {type(exc).__name__}: {exc}")
+                if committed and release_errors:
+                    self.status = "DAILY_RECOVERY_COMMITTED_RELEASE_UNCONFIRMED"
+                errors.extend(release_errors)
+
+    def _release_exact_daily_lock(self, errors: list[str]) -> None:
+        # close 是唯一的釋放動作，沒有 LOCK_UN 成功後再執行 close 的空窗。
+        for guard_name, handle in tuple(self._denial_lock_handles.items()):
+            del self._denial_lock_handles[guard_name]
+            try:
+                handle.close()
+            except BaseException as exc:
+                errors.append(f"denial lock close {guard_name}: {type(exc).__name__}: {exc}")
+
     def run(self) -> str:
         teardown_confirmed = True
         protection_release_errors: list[str] = []
@@ -2064,7 +2305,8 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
             self._verify_success()
             self._safe_point("before_success_commit")
             self.status = "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
-            self._event("transaction_committed")
+            self._event("source_transition_verified_before_finalization"
+                        if self.previous_commit is not None else "transaction_committed")
             self._write_receipt()
             if self.previous_commit is not None:
                 self._safe_point("after_source_receipt_seal")
@@ -2109,7 +2351,9 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
             # lock release 或 signal ownership teardown。
             for name, release in (() if self.previous_commit is not None else (
                 ("staging cleanup", self._cleanup_staging),
-                ("denial lock release", self._release_all_denial_locks),
+                *(() if self.allow_exact_daily_dedup_recovery else (
+                    ("denial lock release", self._release_all_denial_locks),
+                )),
             )):
                 try:
                     release()
@@ -2125,6 +2369,8 @@ print(json.dumps({'decision':'PASS' if not decision.triggered and managed['decis
                     protection_release_errors.append(
                         f"signal teardown: {type(exc).__name__}: {exc}"
                     )
+            if self.allow_exact_daily_dedup_recovery:
+                self._finish_exact_daily_recovery(teardown_confirmed, protection_release_errors)
         if not teardown_confirmed:
             self.status = "SIGNAL_TEARDOWN_UNCONFIRMED_NO_GO"
         if protection_release_errors:
@@ -2169,6 +2415,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--activate", action="store_true")
     parser.add_argument("--allow-same-root-daily-denial-recovery", action="store_true",
                         help="明示只恢復同 root daily 已知 managed-cache denial；不切換 source、不 kickstart。")
+    parser.add_argument("--cadence-recovery-reviewed-commit",
+                        help="僅本次 daily cadence 事故：已審且已部署的完整 TOP10 commit，須等於 accepted-commit")
+    parser.add_argument("--cadence-recovery-core-gate-sha256",
+                        help="與上述 commit 成對提供的已審 Core gate 實體 SHA256；缺值拒絕")
+    parser.add_argument("--allow-exact-daily-dedup-recovery", action="store_true",
+                        help="允許原 same-root 恢復入口處理固定的 12/1 日報去重停損")
     return parser.parse_args()
 
 
@@ -2185,6 +2437,9 @@ def main() -> int:
             accepted_commit=args.accepted_commit,
             previous_commit=getattr(args, "previous_commit", None),
             allow_same_root_daily_denial_recovery=getattr(args, "allow_same_root_daily_denial_recovery", False),
+            cadence_recovery_reviewed_commit=getattr(args, "cadence_recovery_reviewed_commit", None),
+            cadence_recovery_core_gate_sha256=getattr(args, "cadence_recovery_core_gate_sha256", None),
+            allow_exact_daily_dedup_recovery=getattr(args, "allow_exact_daily_dedup_recovery", False),
             environment_root=getattr(args, "environment_root", None),
             launch_agents_dir=args.launch_agents_dir,
             expected_old_root=args.expected_old_root,

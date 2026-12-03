@@ -1132,6 +1132,7 @@ def evaluate_runtime(
     *,
     unknown_paths: Sequence[str] = (),
     registered_unmetered_paths: Sequence[str] = (),
+    completed_daily_dedup: bool = False,
 ) -> StopDecision:
     if not samples:
         return StopDecision(True, ("MISSING_RUNTIME_SAMPLE",))
@@ -1140,6 +1141,13 @@ def evaluate_runtime(
         return StopDecision(True, ("MISSING_RUNTIME_CAPACITY_SAMPLE",))
     latest = capacity_samples[-1]
     live_samples = [sample for sample in samples if sample.phase == "live"]
+    # 確認去重且已退出時，仍用實際取得的最後資源觀測判斷異常。
+    dedup_final_samples = (
+        [sample for sample in samples if sample.phase == "final"]
+        if completed_daily_dedup and not live_samples
+        else []
+    )
+    resource_samples = live_samples or dedup_final_samples
     reasons: list[str] = []
     if latest.project_bytes > policy.max_bytes:
         reasons.append("PROJECT_BYTES_BUDGET_EXCEEDED")
@@ -1153,7 +1161,7 @@ def evaluate_runtime(
     if latest.host_free_bytes < reserve:
         reasons.append("HOST_RUNTIME_FREE_SPACE_BELOW_THRESHOLD")
     if global_policy.require_swap_metric and any(
-        sample.swap_bytes is None for sample in live_samples
+        sample.swap_bytes is None for sample in resource_samples
     ):
         reasons.append("SWAP_METRIC_UNAVAILABLE")
     if any(sample.rss_bytes is None for sample in live_samples):
@@ -1163,16 +1171,16 @@ def evaluate_runtime(
         and (not global_policy.require_swap_metric or sample.swap_bytes is not None)
         for sample in live_samples
     )
-    if not has_valid_live_sample:
+    if not has_valid_live_sample and not dedup_final_samples:
         reasons.append("MISSING_VALID_LIVE_RESOURCE_SAMPLE")
     observed_rss = [
-        sample.rss_bytes for sample in live_samples if sample.rss_bytes is not None
+        sample.rss_bytes for sample in resource_samples if sample.rss_bytes is not None
     ]
     if observed_rss and max(observed_rss) > policy.max_process_tree_rss_bytes:
         reasons.append("PROCESS_TREE_RSS_BUDGET_EXCEEDED")
     baseline_swap = samples[0].swap_bytes
     observed_swap = [
-        sample.swap_bytes for sample in live_samples if sample.swap_bytes is not None
+        sample.swap_bytes for sample in resource_samples if sample.swap_bytes is not None
     ]
     swap_peak_growth_bytes = (
         max(observed_swap) - baseline_swap
@@ -1182,14 +1190,14 @@ def evaluate_runtime(
         swap_peak_growth_bytes is not None
         and swap_peak_growth_bytes > policy.max_swap_growth_bytes
     )
-    latest_live = live_samples[-1] if live_samples else None
+    latest_resource = resource_samples[-1] if resource_samples else None
     if (
         swap_fallback_threshold_exceeded
-        and latest_live is not None
-        and latest_live.memory_pressure_level is None
+        and latest_resource is not None
+        and latest_resource.memory_pressure_level is None
     ):
         reasons.append("MEMORY_PRESSURE_METRIC_UNAVAILABLE_SWAP_GROWTH_BUDGET_EXCEEDED")
-    recent_pressure = [sample.memory_pressure_level for sample in live_samples[-2:]]
+    recent_pressure = [sample.memory_pressure_level for sample in resource_samples[-2:]]
     if len(recent_pressure) == 2 and all(
         level is not None and level >= 3 for level in recent_pressure
     ):
@@ -1246,12 +1254,12 @@ def evaluate_runtime(
             and recent[0].project_bytes < recent[1].project_bytes < recent[2].project_bytes
         ):
             reasons.append("NO_STABILIZATION_OR_RECLAIM")
-    recent_live = live_samples[-3:]
-    swaps = [item.swap_bytes for item in recent_live]
-    rss_values = [item.rss_bytes for item in recent_live]
-    pressure_values = [item.memory_pressure_level for item in recent_live]
+    recent_resources = resource_samples[-3:]
+    swaps = [item.swap_bytes for item in recent_resources]
+    rss_values = [item.rss_bytes for item in recent_resources]
+    pressure_values = [item.memory_pressure_level for item in recent_resources]
     if (
-        len(recent_live) == 3
+        len(recent_resources) == 3
         and all(value is None for value in pressure_values)
         and all(value is not None for value in rss_values)
         and int(rss_values[0]) < int(rss_values[1]) < int(rss_values[2])
@@ -2110,8 +2118,12 @@ def _write_receipt(
             raise FileExistsError(f"invocation receipt 已存在: {archive_path.stem}")
     elif claim_token is not None:
         raise FileNotFoundError(f"invocation claim 已遺失: {archive_path.stem}")
+    dedup_projection_first = update_latest and payload.get("daily_publish_outcome") == "ALREADY_CONFIRMED"
+    if dedup_projection_first:
+        # 最新投影失敗時保留 invocation claim，讓原錯誤路徑封存 STOPPED。
+        _atomic_json(receipt_path, payload)
     _atomic_json(archive_path, payload)
-    if update_latest:
+    if update_latest and not dedup_projection_first:
         _atomic_json(receipt_path, payload)
     return archive_path
 
@@ -2567,6 +2579,11 @@ def run_guarded_job(
     ):
         raise ValueError("max_runtime_seconds 必須大於 0")
     root = root.resolve()
+    guarded_daily_publish = (
+        policy.job == "daily"
+        and not validation_only
+        and tuple(command) == ("/bin/bash", str(root / "scripts/run_daily_publish.sh"))
+    )
     observation_deadline_seconds = (
         _FOG_OBSERVATION_DEADLINE_SECONDS
         if policy.job == FOG_JOB
@@ -2601,10 +2618,17 @@ def run_guarded_job(
                 sample.monotonic_timestamp if sample.monotonic_timestamp is not None else sample.timestamp))
 
     def runtime_decision(**kwargs: Any) -> StopDecision:
-        decision = evaluate_runtime(global_policy, policy, observed_samples(samples), **kwargs)
+        decision = evaluate_runtime(
+            global_policy, policy, observed_samples(samples),
+            completed_daily_dedup=confirmed_daily_dedup(), **kwargs,
+        )
         with memory_lock:
             reasons = tuple(dict.fromkeys((*decision.reasons, *memory_errors)))
         return StopDecision(bool(reasons), reasons, decision.warnings)
+
+    def confirmed_daily_dedup() -> bool:
+        # 76 保留給以原定 argv 啟動且走完持鎖收據核對的 wrapper。
+        return guarded_daily_publish and process is not None and process.returncode == 76
 
     def stop_memory_monitor() -> None:
         memory_stop.set()
@@ -2940,8 +2964,10 @@ def run_guarded_job(
             saved_environment[key] = os.environ.get(key)
             os.environ[key] = value
         spawn_command = list(command)
+        if guarded_daily_publish:
+            spawn_command.append("--storage-guard-dedup")
         if external is not None:
-            spawn_command = _external_cache_spawn_command(root, policy, external, command)
+            spawn_command = _external_cache_spawn_command(root, policy, external, spawn_command)
         if validation_only:
             trusted_validation_entrypoint = _verify_trusted_validation_entrypoint(
                 trusted_validation_entrypoint,
@@ -2978,7 +3004,7 @@ def run_guarded_job(
         spawn_attempted = True
         process, process_group = _spawn_verified_process_group(spawn_command, cwd=root)
         started_at = monotonic_now()
-        # Fog 目標使用 hard maximum 的 70%，其餘 job 維持 95%。
+        # Fog 目標使用 hard maximum 的 70%，其他先取 95%，daily 再限制提早目標。
         # 2026-09-14 production meter_paths 在 DuckDB rebuild I/O 競爭時曾達
         # 14.25 秒、sample_total 14.79 秒；80% target 的 12 秒 completion
         # headroom 已被合法 probe 打穿。70% target 留 18 秒，涵蓋目前實測尖峰
@@ -2993,6 +3019,10 @@ def run_guarded_job(
             )
             / _LIVE_SAMPLE_SCHEDULE_DENOMINATOR
         )
+        if policy.job == "daily":
+            # 日報實測 base sample 20.23 秒，再為原 cache 10 秒預算留餘裕。
+            # 提前到最多 28 秒開始；hard 60 秒與真正失明停損不變。
+            sample_schedule_interval = min(sample_schedule_interval, 28.0)
         next_sample_target = started_at + sample_schedule_interval
         last_safe_observation_at = started_at
         def sample_live_child() -> tuple[float, float] | None:
@@ -3449,10 +3479,15 @@ def run_guarded_job(
         if temp_guard is not None:
             temp_guard.finish()
         final_reclaim = reclaim_allowlisted(root, rules, execute=os.environ.get("AI_CORE_CACHE_MODE") != "directory")
+        deduplicated = confirmed_daily_dedup()
+        if deduplicated and external is not None:
+            # 外接 FD 尚未收妥時，不提交已確認去重的成功收據。
+            external.close()
+            external = None
         final_receipt = receipt_payload(
             policy=policy,
             command=command,
-            status="OK" if process.returncode == 0 else "CHILD_FAILED",
+            status="OK" if process.returncode == 0 or deduplicated else "CHILD_FAILED",
             samples=samples,
             reasons=(),
             child_exit_code=process.returncode,
@@ -3466,6 +3501,8 @@ def run_guarded_job(
             final_process_group_quiescent=final_process_group_quiescent,
             final_process_group_checked_at=final_process_group_checked_at,
         )
+        if deduplicated:
+            final_receipt["daily_publish_outcome"] = "ALREADY_CONFIRMED"
         if (
             policy.job == FOG_JOB
             and resolved_trigger == "natural"
@@ -3482,7 +3519,7 @@ def run_guarded_job(
                 )
             )
         write_receipt(final_receipt)
-        return int(process.returncode or 0)
+        return 0 if deduplicated else int(process.returncode or 0)
     except Exception as exc:
         internal_reasons = (
             ("UNTRUSTED_VALIDATION_ENTRYPOINT",)

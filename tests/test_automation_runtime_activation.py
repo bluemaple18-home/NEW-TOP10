@@ -3723,6 +3723,170 @@ def test_same_root_recovery_refuses_new_receipt_ancestors(same_root_recovery_env
     assert env["runner"].states == env["before"]
 
 
+@pytest.mark.parametrize("failure", [
+    None, "marker", "archive", "repair", "capacity", "after_clear", "repair_drift",
+    "lock_drift", "rollback_probe", "mask_restore", "close_before_commit", "close_after_commit",
+    "sigint_after_rename", "sigterm_after_rename",
+])
+def test_exact_daily_dedup_recovery(same_root_recovery_env: dict, monkeypatch, failure: str | None) -> None:
+    env = same_root_recovery_env
+    root = env["runtime"]
+    marker = json.loads(env["marker"].read_bytes())
+    stopped = marker["root_receipt"]
+    stopped.update(reasons=["MISSING_VALID_LIVE_RESOURCE_SAMPLE"], child_exit_code=2,
+                   command=["/bin/bash", str(root / "scripts/run_daily_publish.sh")],
+                   samples=[{"phase": "preflight"}, {"phase": "final"}])
+    raw = (json.dumps(stopped, indent=2, sort_keys=True) + "\n").encode()
+    env["archive"].write_bytes(raw)
+    (root / "logs/storage_safety/daily_latest.json").write_bytes(raw)
+    marker.update(reasons=stopped["reasons"], root_receipt_sha256=activation.sha256_bytes(raw))
+    env["marker"].write_text(json.dumps(marker))
+    original = env["marker"].read_bytes()
+    original_inode = env["marker"].stat().st_ino
+
+    monkeypatch.setattr(activation, "DAILY_DEDUP_RECOVERY_ROOT", root)
+    monkeypatch.setattr(activation, "DAILY_DEDUP_RECOVERY_INVOCATION", stopped["invocation_id"])
+    monkeypatch.setattr(activation, "DAILY_DEDUP_RECOVERY_MARKER_SHA256",
+                        "0" * 64 if failure == "marker" else activation.sha256_bytes(original))
+    monkeypatch.setattr(activation, "DAILY_DEDUP_RECOVERY_ARCHIVE_SHA256", activation.sha256_bytes(raw))
+    monkeypatch.setattr(activation, "DAILY_DEDUP_REPAIR_SHA256", {
+        "code.txt": "0" * 64 if failure == "repair" else activation.sha256_file(root / "code.txt"),
+    })
+    if failure == "archive":
+        env["archive"].write_bytes(raw + b" ")
+    if failure == "capacity":
+        env["capacity"]["guard_stop"] = True
+
+    lock = root / "logs/storage_safety/daily.lock"
+    competing_observations = []
+
+    class CloseAfterEffect:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def fileno(self):
+            return self.handle.fileno()
+
+        def close(self):
+            self.handle.close()
+            with lock.open("rb") as observer:
+                try:
+                    flock(observer.fileno(), activation.fcntl.LOCK_EX | activation.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    acquired = False
+                else:
+                    acquired = True
+            competing_observations.append((acquired, env["marker"].exists()))
+            raise OSError("模擬實際 close 後才收到錯誤")
+
+    def fault(event, _job):
+        if event in ("before_bootstrap", "after_bootstrap", "before_denial_clear"):
+            assert env["marker"].read_bytes() == original
+        if event == "before_denial_clear":
+            assert tx._receipt_durable and not tx.armed
+        if failure == "after_clear" and event == "after_denial_clear":
+            raise activation.ActivationError("模擬接管原 marker 後失敗")
+        if failure == "repair_drift" and event == "after_denial_clear":
+            (root / "code.txt").write_text("changed after marker capture\n")
+        if failure == "lock_drift" and event == "after_denial_clear":
+            lock.rename(lock.with_suffix(".moved"))
+            lock.touch()
+        if failure == "rollback_probe" and event == "after_bootstrap_mutation_before_probe":
+            raise activation.ActivationError("模擬重新載入生效但尚未完成讀回")
+        if (failure, event) in (("close_before_commit", "after_bootstrap"),
+                                ("close_after_commit", "before_denial_clear")):
+            tx._denial_lock_handles["daily"] = CloseAfterEffect(tx._denial_lock_handles["daily"])
+
+    tx = env["build_recovery"](allow_same_root_daily_denial_recovery=True,
+                               allow_exact_daily_dedup_recovery=True, fault_hook=fault)
+    probe, mask, flock = tx._probe, signal.pthread_sigmask, activation.fcntl.flock
+    original_mask = mask(signal.SIG_BLOCK, set())
+    fault_seen = False
+
+    def fail_probe(label):
+        nonlocal fault_seen
+        if tx._rollback_in_progress and not fault_seen:
+            fault_seen = True
+            raise activation.ActivationError("模擬回退首次讀回失敗")
+        return probe(label)
+
+    def fail_mask(how, bits):
+        nonlocal fault_seen
+        if tx._receipt_durable and how == signal.SIG_SETMASK:
+            fault_seen = True
+            raise OSError("模擬收尾 mask 無法恢復")
+        return mask(how, bits)
+
+    rename = activation.os.rename
+
+    def signal_after_rename(src, dst, *args, **kwargs):
+        nonlocal fault_seen
+        rename(src, dst, *args, **kwargs)
+        if Path(src) == env["marker"]:
+            fault_seen = True
+            with lock.open("rb") as observer:
+                with pytest.raises(BlockingIOError):
+                    flock(observer.fileno(), activation.fcntl.LOCK_EX | activation.fcntl.LOCK_NB)
+            signal.raise_signal(signal.SIGINT if failure == "sigint_after_rename" else signal.SIGTERM)
+
+    signal_case = failure in ("sigint_after_rename", "sigterm_after_rename")
+    close_case = failure in ("close_before_commit", "close_after_commit")
+    try:
+        with monkeypatch.context() as scoped:
+            if failure == "rollback_probe":
+                scoped.setattr(tx, "_probe", fail_probe)
+            elif failure == "mask_restore":
+                scoped.setattr(signal, "pthread_sigmask", fail_mask)
+            elif signal_case:
+                scoped.setattr(activation.os, "rename", signal_after_rename)
+            if signal_case or close_case or failure in ("after_clear", "repair_drift", "lock_drift"):
+                with pytest.raises(activation.ActivationError, match="protection release failed"):
+                    tx.run()
+                result = "NO_GO"
+            else:
+                result = tx.run()
+    finally:
+        mask(signal.SIG_SETMASK, original_mask)
+    with lock.open("rb") as observer:
+        flock(observer.fileno(), activation.fcntl.LOCK_EX | activation.fcntl.LOCK_NB)
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    if failure == "close_after_commit":
+        assert tx.status == "DAILY_RECOVERY_COMMITTED_RELEASE_UNCONFIRMED"
+        assert competing_observations == [(True, False)]
+        assert not env["marker"].exists()
+        assert env["runner"].states == env["before"]
+        assert Path(tx.recovery_evidence["captured_marker"]).stat().st_ino == original_inode
+        return
+    if failure is not None:
+        if signal_case or failure in ("rollback_probe", "mask_restore"):
+            assert fault_seen
+        if failure == "close_before_commit":
+            assert competing_observations == [(False, True)]
+        observed = {
+            "after_clear": "NO_GO",
+            "repair_drift": "NO_GO",
+            "lock_drift": "NO_GO",
+            "rollback_probe": "ROLLBACK_VERIFICATION_FAILED",
+            "mask_restore": "SIGNAL_TEARDOWN_UNCONFIRMED_NO_GO",
+            "close_before_commit": "NO_GO",
+            "sigint_after_rename": "NO_GO",
+            "sigterm_after_rename": "NO_GO",
+        }
+        acceptable = (observed[failure],) if failure in observed else ("PRECHECK_FAILED", "ROLLED_BACK_NO_GO")
+        assert result in acceptable, tx.failure
+        assert env["marker"].read_bytes() == original
+        assert env["marker"].stat().st_ino == original_inode
+        if failure in ("repair_drift", "lock_drift"):
+            assert not env["runner"].states["com.new-top10.daily"]["loaded"]
+        return
+    assert env["runner"].states == env["before"]
+    assert result == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING", tx.failure
+    assert not env["marker"].exists()
+    backup = env["receipt"].parent / f"{env['receipt'].stem}.prestate"
+    assert (backup / "daily.denial.json").read_bytes() == original
+    assert (backup / "daily.root-receipt.json").read_bytes() == raw
+
+
 def test_same_root_recovery_success(same_root_recovery_env: dict) -> None:
     env = same_root_recovery_env
     before = {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")}
@@ -4086,6 +4250,9 @@ def test_source_transition_real_git_alias_sibling(source_transition_env: dict) -
     before = path.read_bytes()
     transaction = env["build"]()
     assert transaction.run() == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+    sealed = json.loads(env["receipt"].read_bytes())
+    assert sealed["status"] == "SOURCE_TRANSITION_FINALIZATION_PENDING"
+    assert sealed["source_transition"]["attestation"] == "REQUIRES_PROCESS_EXIT_STATUS_AND_LIVE_SHA_TOPOLOGY"
     assert label in transaction.source_jobs
     assert ("bootout", label) in env["runner"].calls
     assert ("bootstrap", label) in env["runner"].calls
@@ -4175,6 +4342,37 @@ def test_source_transition_real_git_terminal_failure(source_transition_env: dict
     assert injected
     _assert_source_old(env)
     assert not transaction._source_locks
+    if failure != "seal":
+        assert json.loads(env["receipt"].read_bytes())["status"] == "SOURCE_TRANSITION_FINALIZATION_PENDING"
+
+
+def test_source_transition_rejects_staging_residue_after_commit(source_transition_env: dict, monkeypatch) -> None:
+    """清理失敗時仍驗證退回 source 和先前拓樸，封存檔不能單獨證明啟用。"""
+    env = source_transition_env
+    unlink = Path.unlink
+    residual = None
+
+    def hook(event, job):
+        nonlocal residual
+        if event == "after_bootstrap" and residual is None:
+            residual = transaction.jobs[0].staged_path
+            residual.write_bytes(b"fixture staged residue\n")
+
+    def fail_owned_staging(path, *args, **kwargs):
+        if path == residual:
+            raise OSError("fixture staging unlink failed")
+        return unlink(path, *args, **kwargs)
+
+    transaction = env["build"](fault_hook=hook)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_owned_staging)
+        assert transaction.run() == "ROLLED_BACK_NO_GO"
+    _assert_source_old(env)
+    assert residual is not None and residual.read_bytes() == b"fixture staged residue\n"
+    assert "fixture staging unlink failed" in transaction.failure
+    assert not transaction._source_locks
+    assert not transaction._old_denial_lock_handles and not transaction._denial_lock_handles
+    assert json.loads(env["receipt"].read_bytes())["status"] == "SOURCE_TRANSITION_FINALIZATION_PENDING"
 
 
 @pytest.mark.parametrize("failure", ["dirty", "dependency", "running", "missing_receipt", "guard_lock", "ignored_collision"])
@@ -4371,3 +4569,384 @@ def test_source_transition_real_git_rollback_boundary(source_transition_env: dic
             child.terminate()
             child.wait(timeout=5)
             child.stdout.close()
+
+
+@pytest.fixture
+def cadence_recovery_env(same_root_recovery_env: dict, monkeypatch) -> dict:
+    """只驗 clean 已部署前提；真 runtime 的 dirty overlay 必須另案依原部署契約整合。"""
+    env = same_root_recovery_env
+    source, runtime = env["source"], env["runtime"]
+    # 沿用原 fixture 的真 Git、真已 reap PG、原非冪等 launchd fake；不另造 operator。
+    guard_bytes = "# 已審修復 source 的隔離 fixture\n".encode()
+    (source / "app").mkdir()
+    (source / "app/storage_safety.py").write_bytes(guard_bytes)
+    env["git"]("add", "app/storage_safety.py")
+    env["git"]("commit", "-m", "fixture reviewed repair")
+    reviewed = env["git"]("rev-parse", "HEAD")
+    env["git"]("checkout", "--detach", reviewed, root=runtime)
+    core = source.parent / "core"
+    (core / "scripts").mkdir(parents=True)
+    gate = core / "scripts/runtime_cache_capacity_gate.py"
+    gate.write_text("# 已審 shared aggregate gate 的隔離 fixture\n")
+    actor = env["agents"] / "com.new-top10.daily.plist"
+    payload = plistlib.loads(actor.read_bytes())
+    payload.setdefault("EnvironmentVariables", {})["AI_CORE_DIR"] = str(core)
+    actor.write_bytes(plistlib.dumps(payload))
+    stopped = json.loads(env["archive"].read_bytes())
+    stopped["reasons"] = ["LIVE_SAMPLE_CADENCE_EXCEEDED"]
+    raw = (json.dumps(stopped, indent=2, sort_keys=True) + "\n").encode()
+    env["archive"].write_bytes(raw)
+    denial = json.loads(env["marker"].read_bytes())
+    denial.update(reasons=stopped["reasons"], root_receipt=stopped,
+                  root_receipt_sha256=activation.sha256_bytes(raw))
+    env["marker"].write_text(json.dumps(denial))
+    marker_bytes = env["marker"].read_bytes()
+    # 正式常數另有固定值測試；此處只把不可攜的事故身分映射到隔離 fixture。
+    for name, value in {
+        "DAILY_CADENCE_RECOVERY_ROOT": runtime,
+        "DAILY_CADENCE_RECOVERY_INVOCATION": stopped["invocation_id"],
+        "DAILY_CADENCE_RECOVERY_MARKER_SHA256": activation.sha256_bytes(marker_bytes),
+        "DAILY_CADENCE_RECOVERY_ARCHIVE_SHA256": activation.sha256_bytes(raw),
+        "DAILY_CADENCE_REPAIR_GUARD_SHA256": activation.sha256_bytes(guard_bytes),
+    }.items():
+        monkeypatch.setattr(activation, name, value)
+    lock = runtime / "logs/storage_safety/daily.lock"
+    lock.touch()
+    lock_identity = (lock.stat().st_dev, lock.stat().st_ino)
+
+    def build(**kwargs):
+        args = dict(source_root=source, runtime_root=runtime, accepted_commit=reviewed,
+                    launch_agents_dir=env["agents"], expected_old_root=runtime,
+                    receipt_path=env["receipt"], target_jobs=("daily",),
+                    launchctl_bin="launchctl", plutil_bin="plutil", domain="gui/999",
+                    command_runner=env["build_recovery"]().command_runner,
+                    allow_same_root_daily_denial_recovery=True,
+                    cadence_recovery_reviewed_commit=reviewed,
+                    cadence_recovery_core_gate_sha256=activation.sha256_file(gate))
+        args.update(kwargs)
+        return activation.ActivationTransaction(**args)
+
+    return {**env, "build_cadence": build, "reviewed": reviewed, "gate": gate,
+            "gate_sha256": activation.sha256_file(gate), "lock": lock,
+            "lock_identity": lock_identity, "marker_bytes": marker_bytes,
+            "marker_inode": env["marker"].stat().st_ino, "archive_bytes": raw}
+
+
+def test_cadence_recovery_production_binding_is_fixed() -> None:
+    assert activation.SAME_ROOT_RECOVERABLE_REASONS == ["EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED"]
+    assert str(activation.DAILY_CADENCE_RECOVERY_ROOT) == "/Volumes/VibeCode/Development/TOP10-Runtimes/TOP10-runtime-automation-bbd32b4"
+    assert activation.DAILY_CADENCE_RECOVERY_INVOCATION == "daily-20261126T104633Z-17932"
+    assert activation.DAILY_CADENCE_RECOVERY_MARKER_SHA256 == "bb3da87e710e1a97942893682c5395a9bdec389849ec31d25a083365102d9dd9"
+    assert activation.DAILY_CADENCE_RECOVERY_ARCHIVE_SHA256 == "7a6422bc9ae1fc81d8dae509da3824ac9ff26f33d5151a09bed4ea3c11cbfbd6"
+    assert activation.DAILY_CADENCE_REPAIR_GUARD_SHA256 == "edd3a96ebe331c763d91a3ccb21b83960c4500dc832f9df5cdfb3a700566fa20"
+
+
+def _assert_cadence_prestate(env: dict, marker_bytes: bytes) -> None:
+    assert env["marker"].read_bytes() == marker_bytes
+    assert env["archive"].read_bytes() == env["archive_bytes"]
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    assert (env["lock"].stat().st_dev, env["lock"].stat().st_ino) == env["lock_identity"]
+
+
+def test_cadence_recovery_clean_deployed_prerequisite(cadence_recovery_env: dict) -> None:
+    env = cadence_recovery_env
+    tx = env["build_cadence"]()
+    assert tx.run() == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+    assert not env["marker"].exists()
+    evidence = json.loads(env["receipt"].read_bytes())["same_root_recovery"]
+    assert evidence["cadence_repair_source"]["reviewed_commit"] == env["reviewed"]
+    assert evidence["cadence_repair_source"]["core_gate_sha256"] == env["gate_sha256"]
+    assert Path(evidence["marker_backup"]).read_bytes() == env["marker_bytes"]
+    assert env["runner"].states == env["before"]
+    assert env["archive"].read_bytes() == env["archive_bytes"]
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    assert (env["lock"].stat().st_dev, env["lock"].stat().st_ino) == env["lock_identity"]
+    assert not any(op == "kickstart" for op, _ in env["runner"].calls)
+
+
+@pytest.mark.parametrize("missing", ["reviewed", "core", "flag", "mismatch", "short_sha"])
+def test_cadence_recovery_requires_review_pins(cadence_recovery_env: dict, missing: str) -> None:
+    env = cadence_recovery_env
+    args = {}
+    if missing == "reviewed": args["cadence_recovery_reviewed_commit"] = None
+    if missing == "core": args["cadence_recovery_core_gate_sha256"] = None
+    if missing == "flag": args["allow_same_root_daily_denial_recovery"] = False
+    if missing == "mismatch": args["cadence_recovery_reviewed_commit"] = env["old"]
+    if missing == "short_sha": args["cadence_recovery_core_gate_sha256"] = "a" * 8
+    with pytest.raises(activation.ActivationError):
+        env["build_cadence"](**args)
+    _assert_cadence_prestate(env, env["marker_bytes"])
+
+
+@pytest.mark.parametrize("failure", [
+    "no_pins", "foreign_root", "foreign_marker", "foreign_invocation", "archive_hash", "archive_bytes",
+    "mixed_reasons", "dirty_overlay", "other_dirty", "old_guard_clean_commit", "source_commit",
+    "source_before_clear", "core_hash", "core_before_clear", "running", "active_pg", "unknown_pg",
+    "fresh_guard", "fresh_managed", "fresh_command",
+])
+def test_cadence_recovery_fail_closed(cadence_recovery_env: dict, monkeypatch, failure: str) -> None:
+    from app import storage_safety as guard
+    env = cadence_recovery_env
+    marker = env["marker"]
+    args = {}
+    if failure == "no_pins":
+        args.update(cadence_recovery_reviewed_commit=None, cadence_recovery_core_gate_sha256=None)
+    elif failure == "foreign_root":
+        monkeypatch.setattr(activation, "DAILY_CADENCE_RECOVERY_ROOT", env["source"])
+    elif failure in ("foreign_marker", "foreign_invocation", "mixed_reasons", "archive_hash"):
+        denial = json.loads(marker.read_bytes())
+        if failure == "foreign_marker": denial["foreign"] = True
+        if failure == "foreign_invocation": denial["root_invocation_id"] = "daily-foreign"
+        if failure == "mixed_reasons": denial["reasons"].append("EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED")
+        if failure == "archive_hash": denial["root_receipt_sha256"] = "0" * 64
+        marker.write_text(json.dumps(denial))
+        if failure != "foreign_marker":
+            # 單獨驗內層 invocation／reason／archive 契約，避免只撞最外層 marker hash。
+            monkeypatch.setattr(activation, "DAILY_CADENCE_RECOVERY_MARKER_SHA256", activation.sha256_file(marker))
+    elif failure == "archive_bytes":
+        env["archive"].write_bytes(env["archive"].read_bytes() + b" ")
+        env["archive_bytes"] = env["archive"].read_bytes()
+    elif failure in ("dirty_overlay", "other_dirty"):
+        target = env["runtime"] / ("app/storage_safety.py" if failure == "dirty_overlay" else "code.txt")
+        target.write_text("# 正式 dirty overlay 前提的拒絕反例\n")
+    elif failure == "old_guard_clean_commit":
+        target = env["source"] / "app/storage_safety.py"
+        target.write_text("# 已 commit 但仍是舊 guard\n")
+        env["git"]("commit", "-am", "fixture still broken guard")
+        wrong = env["git"]("rev-parse", "HEAD")
+        env["git"]("checkout", "--detach", wrong, root=env["runtime"])
+        args.update(accepted_commit=wrong, cadence_recovery_reviewed_commit=wrong)
+    elif failure == "source_commit":
+        env["git"]("checkout", "--detach", env["old"], root=env["runtime"])
+    elif failure in ("source_before_clear", "core_before_clear"):
+        def hook(event, job):
+            if event == "before_denial_clear":
+                target = env["runtime"] / "app/storage_safety.py" if failure == "source_before_clear" else env["gate"]
+                target.write_text("# 清除前 source 漂移\n")
+        args["fault_hook"] = hook
+    elif failure == "core_hash":
+        args["cadence_recovery_core_gate_sha256"] = "0" * 64
+    elif failure == "running":
+        env["runner"].states["com.new-top10.daily"]["running"] = True
+    elif failure == "active_pg":
+        monkeypatch.setattr(guard, "process_group_is_quiescent", lambda _: False)
+    elif failure == "unknown_pg":
+        def unknown(_):
+            raise RuntimeError("原生 PG 感測失敗，JSON true 不能替代")
+        monkeypatch.setattr(guard, "process_group_is_quiescent", unknown)
+    elif failure == "fresh_guard": env["capacity"]["guard_stop"] = True
+    elif failure == "fresh_managed": env["capacity"]["managed_decision"] = "FAIL"
+    elif failure == "fresh_command":
+        runner = env["build_cadence"]().command_runner
+        def fail_capacity(command):
+            if command[0] == str(env["runtime"] / ".venv/bin/python"):
+                return activation.CommandResult(1, "", "fresh admission failed")
+            return runner(command)
+        args["command_runner"] = fail_capacity
+    before = marker.read_bytes()
+    tx = env["build_cadence"](**args)
+    assert tx.run() != "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+    _assert_cadence_prestate(env, before)
+    assert not any(op in ("bootout", "bootstrap", "kickstart") for op, _ in env["runner"].calls)
+
+
+@pytest.mark.parametrize("failure", ["after_denial_clear", "new_denial", "source_after_clear", "core_after_clear"])
+def test_cadence_recovery_rollback_preserves_marker_and_lock(cadence_recovery_env: dict, failure: str) -> None:
+    env = cadence_recovery_env
+    new = b'{"reason":"NEW_DENIAL"}\n'
+    def hook(event, job):
+        if event == "after_denial_clear":
+            if failure == "new_denial": env["marker"].write_bytes(new)
+            elif failure == "source_after_clear":
+                (env["runtime"] / "app/storage_safety.py").write_text("# 清除後 source 漂移\n")
+                return  # 由 R1 的 forward bootstrap 前 fresh pin 驗證驅動 rollback。
+            elif failure == "core_after_clear":
+                env["gate"].write_text("# 清除後 Core 漂移\n")
+                return
+            raise activation.ActivationError("cadence fixture 注入中止")
+    tx = env["build_cadence"](fault_hook=hook)
+    status = tx.run()
+    if failure == "new_denial":
+        assert status == "ROLLBACK_VERIFICATION_FAILED"
+        assert tx.new_denial_preserved
+        assert env["runner"].states["com.new-top10.daily"]["loaded"] is False
+        _assert_cadence_prestate(env, new)
+    elif failure in ("source_after_clear", "core_after_clear"):
+        # R1：未知 source 禁止 forward／rollback bootstrap；marker 仍須 durable 恢復。
+        assert status == "ROLLBACK_VERIFICATION_FAILED"
+        _assert_cadence_prestate(env, env["marker_bytes"])
+        assert env["marker"].stat().st_ino == env["marker_inode"]
+        assert env["runner"].states["com.new-top10.daily"]["loaded"] is False
+        assert not any(op == "bootstrap" for op, _ in env["runner"].calls)
+    else:
+        assert status == "ROLLED_BACK_NO_GO"
+        _assert_cadence_prestate(env, env["marker_bytes"])
+        assert env["marker"].stat().st_ino == env["marker_inode"]
+        assert env["runner"].states == env["before"]
+
+
+def test_cadence_recovery_cli_pins_are_explicit(monkeypatch) -> None:
+    args = ["activate", "--runtime-root", "/runtime", "--accepted-commit", ACCEPTED_SHA,
+            "--expected-old-root", "/runtime", "--receipt", "/evidence/activation.json", "--job", "daily"]
+    monkeypatch.setattr(sys, "argv", args)
+    assert activation.parse_args().cadence_recovery_reviewed_commit is None
+    assert activation.parse_args().cadence_recovery_core_gate_sha256 is None
+    monkeypatch.setattr(sys, "argv", [*args, "--allow-same-root-daily-denial-recovery",
+                        "--cadence-recovery-reviewed-commit", ACCEPTED_SHA,
+                        "--cadence-recovery-core-gate-sha256", "b" * 64])
+    parsed = activation.parse_args()
+    assert parsed.cadence_recovery_reviewed_commit == ACCEPTED_SHA
+    assert parsed.cadence_recovery_core_gate_sha256 == "b" * 64
+
+
+@pytest.mark.parametrize("source", ["guard", "core"])
+@pytest.mark.parametrize("stage", ["after_clear", "before_forward_bootstrap", "rollback_only"])
+def test_r1_cadence_every_bootstrap_requires_fresh_source(
+        cadence_recovery_env: dict, monkeypatch, source: str, stage: str) -> None:
+    """直接跑原交易；未知 source 時兩向皆零 bootstrap，先還原 marker 再拒絕 rollback 載入。"""
+    env = cadence_recovery_env
+    target = env["runtime"] / "app/storage_safety.py" if source == "guard" else env["gate"]
+    drifted = False
+    restored_before_rollback_pin = False
+    validate = activation.ActivationTransaction._validate_cadence_repair_source
+
+    def observe_pin(self, job):
+        nonlocal restored_before_rollback_pin
+        if stage == "rollback_only" and drifted:
+            assert env["marker"].read_bytes() == env["marker_bytes"]
+            assert env["marker"].stat().st_ino == env["marker_inode"]
+            restored_before_rollback_pin = True
+        # 僅觀察；實際 source／Core 驗證仍呼叫原方法，不能 mock 成 PASS。
+        return validate(self, job)
+
+    monkeypatch.setattr(activation.ActivationTransaction, "_validate_cadence_repair_source", observe_pin)
+    restore = activation.ActivationTransaction._restore_recovery_denial
+
+    def restore_then_drift(self, job):
+        nonlocal drifted
+        result = restore(self, job)
+        if stage == "rollback_only":
+            target.write_text("# rollback bootstrap 前的未知 source 漂移\n")
+            drifted = True
+        return result
+
+    monkeypatch.setattr(activation.ActivationTransaction, "_restore_recovery_denial", restore_then_drift)
+
+    def hook(event, job):
+        nonlocal drifted
+        if stage == "rollback_only" and event == "after_bootout_mutation_before_probe":
+            raise activation.ActivationError("觸發原 rollback，source 稍後才漂移")
+        expected = "after_denial_clear" if stage == "after_clear" else "before_bootstrap"
+        if stage != "rollback_only" and event == expected:
+            target.write_text("# forward bootstrap 前的未知 source 漂移\n")
+            drifted = True
+
+    tx = env["build_cadence"](fault_hook=hook)
+    assert tx.run() == "ROLLBACK_VERIFICATION_FAILED"
+    assert drifted
+    if stage == "rollback_only": assert restored_before_rollback_pin
+    assert not any(op in ("bootstrap", "kickstart") for op, _ in env["runner"].calls)
+    assert env["runner"].states["com.new-top10.daily"]["loaded"] is False
+    _assert_cadence_prestate(env, env["marker_bytes"])
+    assert env["marker"].stat().st_ino == env["marker_inode"]
+    durable = json.loads(env["receipt"].read_bytes())
+    assert durable["status"] == "ROLLBACK_VERIFICATION_FAILED"
+    assert durable["failure"]
+    # 保留原 lock 檔與 inode，但不能洩漏本次 flock。
+    with env["lock"].open("r+") as other:
+        activation.fcntl.flock(other.fileno(), activation.fcntl.LOCK_EX | activation.fcntl.LOCK_NB)
+        activation.fcntl.flock(other.fileno(), activation.fcntl.LOCK_UN)
+
+
+def test_native_clean_checkpoint_then_original_cadence_recovery(cadence_recovery_env: dict, monkeypatch) -> None:
+    """真 Git checkpoint 解除 dirty 前提；不改 operator，hold 到原恢復入口才清除。"""
+    import difflib
+    from app import storage_safety as guard
+    env = cadence_recovery_env
+    runtime, source = env["runtime"], env["source"]
+    path = runtime / "app/storage_safety.py"
+    fixed = path.read_bytes()  # 原 fixture 已將正式 edd3 pin 映射到這組精確修復 bytes。
+    assert activation.sha256_bytes(fixed) == activation.DAILY_CADENCE_REPAIR_GUARD_SHA256
+    # 準備舊 HEAD 的已提交 blob；其後 D 只有具名 guard overlay dirty。
+    (source / "app/storage_safety.py").write_bytes(b"# prior committed guard\n")
+    env["git"]("commit", "-am", "fixture prior source checkpoint")
+    old = env["git"]("rev-parse", "HEAD")
+    env["git"]("checkout", "--detach", old, root=runtime)
+    overlay = b"# previously reviewed old dirty guard overlay\n"
+    path.write_bytes(overlay)
+    assert env["git"]("diff", "HEAD", "--name-only", root=runtime) == "app/storage_safety.py"
+    assert env["git"]("diff", "--cached", "--name-only", root=runtime) == ""
+    actors = {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")}
+    marker_identity = (env["marker"].stat().st_dev, env["marker"].stat().st_ino)
+    capacity_calls, pg_checks = [], []
+    command_runner = env["build_cadence"]().command_runner
+    native_pg = guard.process_group_is_quiescent
+
+    def observe_pg(identity):
+        pg_checks.append(identity)
+        return native_pg(identity)  # 真 observer；不得 mock 成 PASS。
+
+    def observe_command(command):
+        if command[0] == str(runtime / ".venv/bin/python"):
+            capacity_calls.append(tuple(command))
+        return command_runner(command)  # 沿原 fixture 的持鎖 fresh-capacity command 契約。
+
+    monkeypatch.setattr(guard, "process_group_is_quiescent", observe_pg)
+    rejected = env["build_cadence"](
+        accepted_commit=old, cadence_recovery_reviewed_commit=old,
+        receipt_path=env["receipt"].with_name("dirty-rejected.json"), command_runner=observe_command)
+    assert rejected.previous_commit is None
+    assert rejected.run() == "PRECHECK_FAILED"
+    assert "app/storage_safety.py" in rejected.failure
+    assert path.read_bytes() == overlay
+    assert not capacity_calls and not pg_checks
+    _assert_cadence_prestate(env, env["marker_bytes"])
+    assert (env["marker"].stat().st_dev, env["marker"].stat().st_ino) == marker_identity
+    assert {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")} == actors
+    assert not any(op in ("bootout", "bootstrap", "kickstart") for op, _ in env["runner"].calls)
+
+    # 只有固定 patch 進 Git 原生 apply/index/commit；沒有第二個 operator／部署器。
+    patch = env["receipt"].parent / "native-fixed-guard.diff"
+    patch.write_text("diff --git a/app/storage_safety.py b/app/storage_safety.py\n" + "".join(
+        difflib.unified_diff(overlay.decode().splitlines(True), fixed.decode().splitlines(True),
+                             fromfile="a/app/storage_safety.py", tofile="b/app/storage_safety.py")))
+    env["git"]("apply", "--check", str(patch), root=runtime)
+    env["git"]("apply", str(patch), root=runtime)
+    env["git"]("add", "--", "app/storage_safety.py", root=runtime)
+    assert env["git"]("diff", "--cached", "--name-only", root=runtime) == "app/storage_safety.py"
+    env["git"]("commit", "-m", "fixture reviewed fixed guard checkpoint", root=runtime)
+    new = env["git"]("rev-parse", "HEAD", root=runtime)
+    assert len(new) == 40 and new != old
+    assert env["git"]("rev-parse", "HEAD^", root=runtime) == old
+    assert env["git"]("diff-tree", "--no-commit-id", "--name-only", "-r", new, root=runtime) == "app/storage_safety.py"
+    assert env["git"]("diff", "HEAD", "--name-only", root=runtime) == ""
+    assert path.read_bytes() == fixed
+    _assert_cadence_prestate(env, env["marker_bytes"])
+    assert (env["marker"].stat().st_dev, env["marker"].stat().st_ino) == marker_identity
+    assert {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")} == actors
+    assert env["runner"].states == env["before"]
+    assert not any(op in ("bootout", "bootstrap", "kickstart") for op, _ in env["runner"].calls)
+
+    tx = env["build_cadence"](accepted_commit=new, cadence_recovery_reviewed_commit=new,
+                               command_runner=observe_command)
+    assert tx.previous_commit is None
+    assert tx.run() == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING", tx.failure
+    assert pg_checks and len(capacity_calls) == 1
+    assert capacity_calls[0][1:3] == ("-B", "-c")
+    assert "load_policy,take_sample,evaluate_preflight" in capacity_calls[0][3]
+    assert "managed=cache.sample()" in capacity_calls[0][3]
+    assert not env["marker"].exists()
+    evidence = json.loads(env["receipt"].read_bytes())["same_root_recovery"]
+    backup = Path(evidence["marker_backup"])
+    assert backup.read_bytes() == env["marker_bytes"]
+    assert (backup.stat().st_dev, backup.stat().st_ino) == marker_identity
+    assert evidence["cadence_repair_source"]["reviewed_commit"] == new
+    assert evidence["fresh_admission"]["guard_stop"] is False
+    assert evidence["fresh_admission"]["managed_decision"] == "PASS"
+    assert env["archive"].read_bytes() == env["archive_bytes"]
+    assert env["hold"].read_bytes() == env["hold_bytes"]
+    assert (env["lock"].stat().st_dev, env["lock"].stat().st_ino) == env["lock_identity"]
+    assert {p.name: p.read_bytes() for p in env["agents"].glob("*.plist")} == actors
+    assert env["runner"].states == env["before"]
+    assert not any(op in ("kickstart", "enable", "disable") for op, _ in env["runner"].calls)
+    assert activation.sha256_file(path) == activation.DAILY_CADENCE_REPAIR_GUARD_SHA256

@@ -184,15 +184,16 @@ if not match:
 boundary = match.group(1).strip()
 packet_date = packet.get("packet_date")
 
-print(boundary)
-print()
-print(f"review_date={packet_date}, provider=chatgpt, market=TW。")
-print("請用專業台股操盤手角度自由 review；請至少涵蓋：整體評分/信心、選股品質、主要優點、主要風險、可能誤判、強弱族群、隔日觀察重點、可回測研究假設。")
-print("請優先回覆單一 JSON object，欄位名稱可以自然命名；如果資料不足，請明確寫出限制與需要人工判讀的地方。")
-print("不要要求或推測內部演算法、權重、feature engineering、模型或未公開策略參數。")
-print()
-print("以下是已通過本地安全驗證的 review_packet 摘要，內容只取自 verified packet：")
-print(json.dumps(sendable_packet, ensure_ascii=False, separators=(",", ":")))
+# 編輯器會摺疊多行純文字。先將指令排成單行，保留 JSON 序列化全文。
+print(" ".join((
+    " ".join(line.strip() for line in boundary.splitlines() if line.strip()),
+    f"review_date={packet_date}, provider=chatgpt, market=TW。",
+    "請用專業台股操盤手角度自由 review；請至少涵蓋：整體評分/信心、選股品質、主要優點、主要風險、可能誤判、強弱族群、隔日觀察重點、可回測研究假設。",
+    "請優先回覆單一 JSON object，欄位名稱可以自然命名；如果資料不足，請明確寫出限制與需要人工判讀的地方。",
+    "不要要求或推測內部演算法、權重、feature engineering、模型或未公開策略參數。",
+    "以下是已通過本地安全驗證的 review_packet 摘要，內容只取自 verified packet：",
+    json.dumps(sendable_packet, ensure_ascii=False, separators=(",", ":")),
+)))
 ' "$PROJECT_DIR/docs/architecture/EXTERNAL_REVIEW_CONTRACT.md" "$PACKET_FILE"
 }
 
@@ -246,7 +247,7 @@ fi
 
 write_send_js() {
   local prompt_b64
-  prompt_b64="$(read_prompt | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
+  prompt_b64="$(printf '%s' "$SEND_PROMPT" | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
   cat > "$JS_FILE" <<JS
 (() => {
   const prompt = new TextDecoder("utf-8").decode(Uint8Array.from(atob("$prompt_b64"), (char) => char.charCodeAt(0)));
@@ -267,11 +268,18 @@ write_send_js() {
   composer.focus();
   if (composer.tagName === "TEXTAREA" || composer.tagName === "INPUT") {
     composer.value = prompt;
+    composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
   } else {
-    composer.textContent = "";
-    composer.appendChild(document.createTextNode(prompt));
+    const selection = window.getSelection();
+    if (!selection) return JSON.stringify({ ok: false, mode: "fill", reason: "composer_selection_unavailable" });
+    const range = document.createRange();
+    range.selectNodeContents(composer);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    if (!document.execCommand("insertText", false, prompt)) {
+      return JSON.stringify({ ok: false, mode: "fill", reason: "composer_insert_failed" });
+    }
   }
-  composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
   composer.dispatchEvent(new Event("change", { bubbles: true }));
 
   return JSON.stringify({
@@ -287,7 +295,9 @@ JS
 }
 
 write_submit_js() {
-  cat > "$JS_FILE" <<'JS'
+  {
+    if [[ "${1:-}" == "verify" ]]; then printf '%s\n' '/* TOP10_VERIFY_DRAFT */'; fi
+    cat <<'JS'
 (() => {
   const visible = (el) => {
     if (!el) return false;
@@ -302,7 +312,8 @@ write_submit_js() {
     "button[aria-label*='傳送']",
     "button[aria-label*='送出']"
   ];
-  const sendButton = sendSelectors.map((selector) => document.querySelector(selector)).find(visible);
+  const sendButton = sendSelectors.map((selector) => document.querySelector(selector))
+    .find((button) => visible(button) && !button.disabled && button.getAttribute("aria-disabled") !== "true");
   if (!sendButton) {
     return JSON.stringify({
       ok: false,
@@ -312,6 +323,7 @@ write_submit_js() {
       url: location.href
     });
   }
+  if (g.verify_draft) return JSON.stringify({ok: true, mode: "verify_draft"});
   sendButton.click();
   return JSON.stringify({
     ok: true,
@@ -322,6 +334,7 @@ write_submit_js() {
   });
 })()
 JS
+  } > "$JS_FILE"
 }
 
 write_collect_js() {
@@ -383,7 +396,7 @@ write_collect_js() {
       else range.setEndAfter(document.querySelector("main") || document.body);
       // 最後一則 Range 可能帶入 main 尾端的固定免責／模式標籤。
       const text = (range.cloneContents().textContent || "")
-        .replace(/ChatGPT 可能會出錯。請查證重要資訊。最新回覆即時\s*$/, "");
+        .replace(/ChatGPT 可能會出錯。請查證重要資訊。最新回覆(?:提高結構化成品的準確性升級您的方案，使用最先進的 Pro 推理模型，產出更清晰且更周全涵蓋邊緣案例的結果。重新訂閱 Pro)?即時\s*$/, "");
       const role = /^(你說|You said)/.test(heading.innerText.trim()) ? "user" : "assistant";
       return {innerText: text, id: "", getAttribute: key => key === "data-message-author-role" ? role : null};
     });
@@ -475,14 +488,16 @@ wrap_identity_js() {
     expected_account="${TOP10_GEMINI_EXPECTED_ACCOUNT:-}"; expected_title="${TOP10_GEMINI_EXPECTED_TITLE:-}"
   fi
   [[ -n "$expected_account" ]] || { echo "expected_account_required" >&2; return 64; }
-  if grep -q 'sendButton.click()' "$JS_FILE"; then expected_prompt="$(read_prompt)"; fi
-  "$(python_bin)" -c 'import json,sys
+  if grep -Eq 'sendButton\.click\(\)|^/\* TOP10_VERIFY_DRAFT \*/' "$JS_FILE"; then expected_prompt="$SEND_PROMPT"; fi
+  "$(python_bin)" -c 'import json,re,sys
 from pathlib import Path
 path=Path(sys.argv[1]);body=path.read_text()
 if body.startswith('"'"'/* TOP10_AS_IDENTITY */'"'"'):raise SystemExit(0)
+verify_draft = body.startswith("/* TOP10_VERIFY_DRAFT */")
+compare_draft = verify_draft or "sendButton.click()" in body
 provider,url,account,title,prompt=sys.argv[2:]
 if not url.startswith('"'"'https://'"'"'):url='"'"'https://'"'"'+url
-values=json.dumps(dict(provider=provider,url=url,account=account,title=title,prompt=prompt),ensure_ascii=False)
+values=json.dumps(dict(provider=provider,url=url,account=account,title=title,prompt=prompt,verify_draft=verify_draft,compare_draft=compare_draft),ensure_ascii=False)
 body=body.replace('"'"'!bodyText.includes(expectedAccount)'"'"','"'"'identity !== expectedAccount'"'"')
 body=body.replace('"'"'!document.title.includes(expectedTitle) && !bodyText.includes(expectedTitle)'"'"','"'"'document.title !== expectedTitle'"'"')
 prefix='"'"''"'"''"'"'/* TOP10_AS_IDENTITY */
@@ -512,7 +527,7 @@ prefix='"'"''"'"''"'"'/* TOP10_AS_IDENTITY */
  }
  if(identity!==g.account)return reject('"'"'account_identity_mismatch'"'"');
  if(g.provider==='"'"'chatgpt'"'"')for(const menu of document.querySelectorAll('"'"'[role=menu]'"'"'))if(visible(menu))menu.dispatchEvent(new KeyboardEvent('"'"'keydown'"'"',{key:'"'"'Escape'"'"',code:'"'"'Escape'"'"',bubbles:true}));
- if(__SUBMIT__){
+ if(g.compare_draft){
   const editors=[...document.querySelectorAll('"'"'[contenteditable=true],textarea'"'"')].filter(visible);
   if(editors.length!==1||String(editors[0].value??editors[0].innerText).replace(/\\r\\n/g,'"'"'\\n'"'"')!==g.prompt.replace(/\\r\\n/g,'"'"'\\n'"'"'))return reject('"'"'composer_full_text_mismatch'"'"');
  }
@@ -520,13 +535,15 @@ prefix='"'"''"'"''"'"'/* TOP10_AS_IDENTITY */
  const result=JSON.parse(value);result.account_identity=identity;result.guards_verified=true;
  return JSON.stringify(result);
 })()
-'"'"''"'"''"'"'.replace('"'"'__VALUES__'"'"',values).replace('"'"'__SUBMIT__'"'"','"'"'true'"'"' if '"'"'sendButton.click()'"'"' in body else '"'"'false'"'"').replace('"'"'__BODY__'"'"',body.rstrip().rstrip('"'"';'"'"'))
+'"'"''"'"''"'"'
+parts = {"VALUES": values, "BODY": body.rstrip().rstrip(";")}
+prefix = re.sub(r"__(VALUES|BODY)__", lambda match: parts[match[1]], prefix)
 path.write_text(prefix)
 ' "$JS_FILE" "$AS_PROVIDER" "$URL_PART" "$expected_account" "$expected_title" "$expected_prompt"
 }
 
 run_chrome_js() {
-  wrap_identity_js
+  wrap_identity_js || return $?
   local result pending
   result="$(run_chrome_js_once)" || return $?
   pending="$(printf '%s' "$result" | "$(python_bin)" -c 'import json,sys; print("1" if json.load(sys.stdin).get("guard_pending") is True else "0")')" || return 64
@@ -895,19 +912,27 @@ case "$MODE" in
     date_text="$(infer_date)"
     verify_sendable_packet
     refuse_existing_submit
+    SEND_PROMPT="$(read_prompt)"
     init_js_file
     write_send_js
     result="$(run_chrome_js)"
     evidence_path="$(write_evidence fill "$result")"
     printf '%s\n' "$result"
     printf 'evidence=%s\n' "$evidence_path"
+    "$(python_bin)" -c 'import json,sys; d=json.loads(sys.argv[1]); raise SystemExit(0 if d.get("ok") is True and d.get("guards_verified") is True else 1)' "$result"
     sleep 1
+    # 先唯讀核對瀏覽器穩定後的草稿，實際送出前仍由同一守衛重核。
+    write_submit_js verify
+    draft_result="$(run_chrome_js)"
+    printf 'draft_evidence=%s\n' "$(write_evidence draft "$draft_result")"
+    "$(python_bin)" -c 'import json,sys; d=json.loads(sys.argv[1]); raise SystemExit(0 if d.get("mode") == "verify_draft" and d.get("guards_verified") is True else 1)' "$draft_result"
     reserve_submit
     write_submit_js
     submit_result="$(run_chrome_js)"
     submit_path="$(write_evidence submit "$submit_result")"
     printf '%s\n' "$submit_result"
     printf 'submit_evidence=%s\n' "$submit_path"
+    "$(python_bin)" -c 'import json,sys; d=json.loads(sys.argv[1]); raise SystemExit(0 if d.get("ok") is True and d.get("submitted") is True and d.get("guards_verified") is True else 1)' "$submit_result"
     sleep "$WAIT_SECONDS"
     write_collect_js "$date_text"
     collect_result="$(collect_stable_result)"

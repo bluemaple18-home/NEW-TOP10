@@ -290,7 +290,7 @@ fi
 write_send_js() {
   local prompt_b64
   local expected_title_b64 expected_account_b64 expected_plan_b64
-  prompt_b64="$(read_prompt | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
+  prompt_b64="$(printf '%s' "$SEND_PROMPT" | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
   expected_title_b64="$(printf '%s' "$EXPECTED_TITLE" | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
   expected_account_b64="$(printf '%s' "$EXPECTED_ACCOUNT" | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
   expected_plan_b64="$(printf '%s' "$EXPECTED_PLAN" | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
@@ -361,7 +361,9 @@ JS
 }
 
 write_submit_js() {
-  cat > "$JS_FILE" <<'JS'
+  {
+    if [[ "${1:-}" == "verify" ]]; then printf '%s\n' '/* TOP10_VERIFY_DRAFT */'; fi
+    cat <<'JS'
 (() => {
   const visible = (el) => {
     if (!el) return false;
@@ -380,38 +382,21 @@ write_submit_js() {
     "button.send-button"
   ];
   const isStopButton = (button) => /stop|停止/i.test(`${button.getAttribute("aria-label") || ""} ${button.innerText || ""}`);
+  const isSendable = (button) => visible(button) && !button.disabled
+    && button.getAttribute("aria-disabled") !== "true" && !isStopButton(button);
   const visibleButtons = Array.from(document.querySelectorAll("button")).filter(visible);
   const selectorSendButton = sendSelectors
     .map((selector) => document.querySelector(selector))
-    .find((button) => visible(button) && !button.disabled && !isStopButton(button));
+    .find(isSendable);
   const fallbackSendButton = [...visibleButtons]
     .reverse()
-    .find((button) => visible(button)
-      && !button.disabled
-      && !isStopButton(button)
+    .find((button) => isSendable(button)
       && /send|submit|傳送|送出|提交/i.test(`${button.getAttribute("aria-label") || ""} ${button.innerText || ""}`));
   const ariaSendButton = [...visibleButtons]
     .reverse()
-    .find((button) => visible(button)
-      && !button.disabled
-      && !isStopButton(button)
+    .find((button) => isSendable(button)
       && String(button.getAttribute("aria-label") || "").includes("傳送訊息"));
-  const trailingToolbarButton = [...visibleButtons]
-    .reverse()
-    .find((button) => !button.disabled && !isStopButton(button) && String(button.getAttribute("aria-label") || "").trim());
   const sendButton = selectorSendButton || fallbackSendButton || ariaSendButton;
-  const stopButton = Array.from(document.querySelectorAll("button"))
-    .find((button) => visible(button) && !button.disabled && isStopButton(button));
-  if (!sendButton && stopButton) {
-    return JSON.stringify({
-      ok: true,
-      mode: "submit",
-      submitted: true,
-      reason: "generation_already_started",
-      title: document.title,
-      url: location.href
-    });
-  }
   if (!sendButton) {
     return JSON.stringify({
       ok: false,
@@ -428,6 +413,7 @@ write_submit_js() {
         }))
     });
   }
+  if (g.verify_draft) return JSON.stringify({ok: true, mode: "verify_draft"});
   try {
     sendButton.dispatchEvent(new PointerEvent("pointerdown", {bubbles: true, cancelable: true, pointerType: "mouse"}));
     sendButton.dispatchEvent(new MouseEvent("mousedown", {bubbles: true, cancelable: true}));
@@ -445,16 +431,19 @@ write_submit_js() {
   });
 })()
 JS
+  } > "$JS_FILE"
 }
 
 write_collect_js() {
-  local collect_contains_b64
+  local collect_contains_b64 collect_date="${1:-}"
+  if [[ -n "$TEST_PROMPT" ]]; then collect_date=""; fi
   collect_contains_b64="$(printf '%s' "$COLLECT_RESPONSE_CONTAINS" | "$(python_bin)" -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
   cat > "$JS_FILE" <<'JS'
 (() => {
   const textOf = (el) => (el.innerText || el.textContent || "").trim();
   const decode = (value) => new TextDecoder("utf-8").decode(Uint8Array.from(atob(value), (char) => char.charCodeAt(0)));
   const collectContains = decode("__COLLECT_RESPONSE_CONTAINS_B64__");
+  const reviewDate = "__TOP10_REVIEW_DATE__";
   const bodyText = document.body.innerText || "";
   const bodyTail = bodyText.slice(-12000);
   const userSaidMarker = String.fromCharCode(20320, 35498, 20102);
@@ -472,7 +461,7 @@ write_collect_js() {
       return "";
     }
     // 新版 transcript 尾端的模型選單不是 assistant 回答。
-    return response.replace(/\s+New\s+Hydrogen\s*$/, "").trim();
+    return response.replace(/\s+(?:New\s+)?Hydrogen\s*$/, "").trim();
   };
   const transcriptResponses = bodyText.split(userSaidMarker).slice(1).map((segment) => {
     if (!segment.includes(geminiSaidMarker)) {
@@ -480,6 +469,15 @@ write_collect_js() {
     }
     return cleanResponse(segment.split(geminiSaidMarker).pop());
   }).filter(Boolean);
+  const reviewTurn = reviewDate
+    ? bodyText.split(userSaidMarker).slice(1).map((segment) => {
+        const boundary = segment.indexOf(geminiSaidMarker);
+        const user = boundary < 0 ? segment : segment.slice(0, boundary);
+        const packetDate = user.match(/"packet_date"\s*:\s*"(\d{4}-\d{2}-\d{2})"/)?.[1];
+        if (!user.includes(`review_date=${reviewDate}, provider=gemini, market=TW`) || packetDate !== reviewDate) return null;
+        return { response: boundary < 0 ? "" : cleanResponse(segment.slice(boundary + geminiSaidMarker.length)) };
+      }).filter(Boolean).pop()
+    : null;
   const responseSelectors = [
     "model-response",
     "[data-test-id='response']",
@@ -510,7 +508,10 @@ write_collect_js() {
     ? matchingTranscriptResponse
     : transcriptResponses[transcriptResponses.length - 1] || "";
   const lastAssistant = visibleResponses[visibleResponses.length - 1] || "";
-  const rawResponse = latestTranscriptResponse || matchingVisibleResponse || (collectContains ? "" : cleanResponse(lastAssistant));
+  const response = reviewTurn?.response || "";
+  const rawResponse = reviewDate
+    ? (!collectContains || response.includes(collectContains) ? response : "")
+    : latestTranscriptResponse || matchingVisibleResponse || (collectContains ? "" : cleanResponse(lastAssistant));
   return JSON.stringify({
     ok: Boolean(rawResponse),
     mode: "collect",
@@ -525,19 +526,23 @@ write_collect_js() {
   });
 })()
 JS
-  "$(python_bin)" -c 'import sys
+  "$(python_bin)" -c 'import re
+import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-collect_contains = sys.argv[2]
+collect_contains, collect_date = sys.argv[2:]
+if collect_date and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", collect_date):
+    raise SystemExit("invalid review date")
 text = path.read_text(encoding="utf-8")
 text = text.replace("__COLLECT_RESPONSE_CONTAINS_B64__", collect_contains)
+text = text.replace("__TOP10_REVIEW_DATE__", collect_date)
 path.write_text(text, encoding="utf-8")
-' "$JS_FILE" "$collect_contains_b64"
+' "$JS_FILE" "$collect_contains_b64" "$collect_date"
 }
 
 run_probe_js() {
-  wrap_identity_js
+  wrap_identity_js || return $?
   # 喚醒事件先返回，避免在同一 AppleEvent 內等待冷分頁恢復。
   "$(python_bin)" -c 'import json
 import re
@@ -645,14 +650,16 @@ wrap_identity_js() {
     expected_account="${TOP10_GEMINI_EXPECTED_ACCOUNT:-}"; expected_title="${TOP10_GEMINI_EXPECTED_TITLE:-}"
   fi
   [[ -n "$expected_account" ]] || { echo "expected_account_required" >&2; return 64; }
-  if grep -q 'sendButton.click()' "$JS_FILE"; then expected_prompt="$(read_prompt)"; fi
-  "$(python_bin)" -c 'import json,sys
+  if grep -Eq 'sendButton\.click\(\)|^/\* TOP10_VERIFY_DRAFT \*/' "$JS_FILE"; then expected_prompt="$SEND_PROMPT"; fi
+  "$(python_bin)" -c 'import json,re,sys
 from pathlib import Path
 path=Path(sys.argv[1]);body=path.read_text()
 if body.startswith('"'"'/* TOP10_AS_IDENTITY */'"'"'):raise SystemExit(0)
+verify_draft = body.startswith("/* TOP10_VERIFY_DRAFT */")
+compare_draft = verify_draft or "sendButton.click()" in body
 provider,url,account,title,prompt=sys.argv[2:]
 if not url.startswith('"'"'https://'"'"'):url='"'"'https://'"'"'+url
-values=json.dumps(dict(provider=provider,url=url,account=account,title=title,prompt=prompt),ensure_ascii=False)
+values=json.dumps(dict(provider=provider,url=url,account=account,title=title,prompt=prompt,verify_draft=verify_draft,compare_draft=compare_draft),ensure_ascii=False)
 body=body.replace('"'"'!bodyText.includes(expectedAccount)'"'"','"'"'identity !== expectedAccount'"'"')
 body=body.replace('"'"'!document.title.includes(expectedTitle) && !bodyText.includes(expectedTitle)'"'"','"'"'document.title !== expectedTitle'"'"')
 prefix='"'"''"'"''"'"'/* TOP10_AS_IDENTITY */
@@ -682,7 +689,7 @@ prefix='"'"''"'"''"'"'/* TOP10_AS_IDENTITY */
  }
  if(identity!==g.account)return reject('"'"'account_identity_mismatch'"'"');
  if(g.provider==='"'"'chatgpt'"'"')for(const menu of document.querySelectorAll('"'"'[role=menu]'"'"'))if(visible(menu))menu.dispatchEvent(new KeyboardEvent('"'"'keydown'"'"',{key:'"'"'Escape'"'"',code:'"'"'Escape'"'"',bubbles:true}));
- if(__SUBMIT__){
+ if(g.compare_draft){
   const editors=[...document.querySelectorAll('"'"'[contenteditable=true],textarea'"'"')].filter(visible);
   if(editors.length!==1||String(editors[0].value??editors[0].innerText).replace(/\\r\\n/g,'"'"'\\n'"'"')!==g.prompt.replace(/\\r\\n/g,'"'"'\\n'"'"'))return reject('"'"'composer_full_text_mismatch'"'"');
  }
@@ -690,13 +697,15 @@ prefix='"'"''"'"''"'"'/* TOP10_AS_IDENTITY */
  const result=JSON.parse(value);result.account_identity=identity;result.guards_verified=true;
  return JSON.stringify(result);
 })()
-'"'"''"'"''"'"'.replace('"'"'__VALUES__'"'"',values).replace('"'"'__SUBMIT__'"'"','"'"'true'"'"' if '"'"'sendButton.click()'"'"' in body else '"'"'false'"'"').replace('"'"'__BODY__'"'"',body.rstrip().rstrip('"'"';'"'"'))
+'"'"''"'"''"'"'
+parts = {"VALUES": values, "BODY": body.rstrip().rstrip(";")}
+prefix = re.sub(r"__(VALUES|BODY)__", lambda match: parts[match[1]], prefix)
 path.write_text(prefix)
 ' "$JS_FILE" "$AS_PROVIDER" "$URL_PART" "$expected_account" "$expected_title" "$expected_prompt"
 }
 
 run_chrome_js() {
-  wrap_identity_js
+  wrap_identity_js || return $?
   local result pending
   result="$(run_chrome_js_once)" || return $?
   pending="$(printf '%s' "$result" | "$(python_bin)" -c 'import json,sys; print("1" if json.load(sys.stdin).get("guard_pending") is True else "0")')" || return 64
@@ -936,6 +945,7 @@ case "$MODE" in
     date_text="$(infer_date)"
     verify_sendable_packet
     refuse_existing_submit
+    SEND_PROMPT="$(read_prompt)"
     init_js_file
     write_send_js
     result="$(run_chrome_js)"
@@ -944,6 +954,11 @@ case "$MODE" in
     printf 'evidence=%s\n' "$evidence_path"
     require_payload_ok fill "$result"
     sleep 1
+    # 先唯讀核對瀏覽器穩定後的草稿，實際送出前仍由同一守衛重核。
+    write_submit_js verify
+    draft_result="$(run_chrome_js)"
+    printf 'draft_evidence=%s\n' "$(write_evidence draft "$draft_result")"
+    "$(python_bin)" -c 'import json,sys; d=json.loads(sys.argv[1]); raise SystemExit(0 if d.get("mode") == "verify_draft" and d.get("guards_verified") is True else 1)' "$draft_result"
     reserve_submit
     write_submit_js
     submit_result="$(run_chrome_js)"
@@ -952,7 +967,7 @@ case "$MODE" in
     printf 'submit_evidence=%s\n' "$submit_path"
     require_payload_ok submit "$submit_result"
     sleep "$WAIT_SECONDS"
-    write_collect_js
+    write_collect_js "$date_text"
     collect_result="$(run_chrome_js)"
     collect_path="$(write_evidence collect "$collect_result")"
     printf '%s\n' "$collect_result"
@@ -964,7 +979,7 @@ case "$MODE" in
     date_text="$(infer_date)"
     verify_sendable_packet
     init_js_file
-    write_collect_js
+    write_collect_js "$date_text"
     collect_result="$(run_chrome_js)"
     collect_path="$(write_evidence collect "$collect_result")"
     printf '%s\n' "$collect_result"
