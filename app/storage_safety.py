@@ -3684,9 +3684,17 @@ def run_guarded_job(
         pure_timeout = (
             external_cache_required
             and os.environ.get("AI_CORE_CACHE_MODE") == "directory"
-            and type(exc) is ExternalCacheError
-            and reasons == ("EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED",)
-            and _pure_managed_timeout(exc, trusted_timeout_types)
+            and (
+                (type(exc) is ExternalCacheError
+                 and reasons == ("EXTERNAL_CACHE_MANAGED_ADMISSION_DENIED",)
+                 and _pure_managed_timeout(exc, trusted_timeout_types))
+                or (policy.job == FOG_JOB
+                    and type(exc) is StorageObservationError
+                    and reasons == ("METER_PATHS_PROBE_DEADLINE_EXCEEDED",)
+                    and exc.reason == "METER_PATHS_PROBE_DEADLINE_EXCEEDED"
+                    and exc.__cause__ is None
+                    and exc.__context__ is None)
+            )
             and not observed_unknown_paths
             and not observed_registered_unmetered_paths
         )

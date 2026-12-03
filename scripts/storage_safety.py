@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import asdict, replace
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 
@@ -27,7 +30,7 @@ from app.storage_safety import (  # noqa: E402
     run_guarded_job,
     take_sample,
 )
-from app.external_cache import reject_external_isolation  # noqa: E402
+from app.external_cache import ExternalCache, reject_external_isolation  # noqa: E402
 
 
 DEFAULT_POLICY = PROJECT_ROOT / "docs" / "operations" / "top10-storage-policy.json"
@@ -58,6 +61,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     reclaim = subparsers.add_parser("reclaim", help="執行或 dry-run allowlisted 回收")
     reclaim.add_argument("--job", required=True)
     reclaim.add_argument("--execute", action="store_true")
+    reclaim.add_argument("--include-external-cache", action="store_true",
+                         help="同一 job 鎖內沿原政策回收外接過期字型；預設僅盤點")
 
     run = subparsers.add_parser("run", help="在 guard 內執行 child command")
     run.add_argument("--job", required=True)
@@ -96,6 +101,96 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def resolve_policy(path: Path) -> Path:
     return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+@contextmanager
+def _reclaim_job_lock(root: Path, job: str):
+    """只開原穩定 inode；固定祖先目錄並在每次回收前核對路徑身分。"""
+    if not job or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789-" for char in job):
+        raise ValueError("reclaim job 名稱不符")
+    parent = Path(os.path.abspath(root)) / "logs/storage_safety"
+    directories = []
+    lock_fd = None
+    try:
+        current = Path(parent.anchor)
+        directories.append((current, os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)))
+        for part in parent.parts[1:]:
+            current /= part
+            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                         dir_fd=directories[-1][1])
+            directories.append((current, fd))
+        name = f"{job}.lock"
+        before = os.stat(name, dir_fd=directories[-1][1], follow_symlinks=False)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1):
+            raise ValueError("reclaim lock 身分不符")
+        lock_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                          dir_fd=directories[-1][1])
+
+        def verify():
+            for path, fd in directories:
+                held, live = os.fstat(fd), path.lstat()
+                if (not stat.S_ISDIR(live.st_mode)
+                        or (held.st_dev, held.st_ino) != (live.st_dev, live.st_ino)):
+                    raise ValueError("reclaim lock 父目錄身分漂移")
+            held = os.fstat(lock_fd)
+            live = os.stat(name, dir_fd=directories[-1][1], follow_symlinks=False)
+            for info in (before, held, live):
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                        or info.st_nlink != 1
+                        or (info.st_dev, info.st_ino) != (before.st_dev, before.st_ino)):
+                    raise ValueError("reclaim lock 身分不符")
+
+        verify()
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify()
+        yield lock_fd, verify
+    finally:
+        # 關閉 descriptor 即釋鎖；原 lock 與停損 marker 一律保留。
+        if lock_fd is not None:
+            os.close(lock_fd)
+        for _, fd in reversed(directories):
+            os.close(fd)
+
+
+def _reclaim(args, job_policy, rules) -> int:
+    """預設成功 JSON 維持原樣；加選項才分別回報兩軌結果。"""
+    if not args.execute and not args.include_external_cache:
+        result = reclaim_allowlisted(PROJECT_ROOT, rules, execute=False)
+        print(json.dumps(asdict(result), ensure_ascii=False, sort_keys=True))
+        return 0
+    project = {"dry_run": not args.execute}
+    external = {"dry_run": not args.execute}
+    stage = project
+    try:
+        scope = (_reclaim_job_lock(PROJECT_ROOT, args.job) if args.execute
+                 else nullcontext((None, lambda: None)))
+        with scope as (fd, verify):
+            verify()
+            project["result"] = asdict(reclaim_allowlisted(PROJECT_ROOT, rules, execute=args.execute))
+            if args.include_external_cache:
+                stage = external
+                verify()
+                rule = next((rule for rule in rules if rule.rule_id == "runtime_workspace"), None)
+                if rule is None:
+                    raise ValueError("EXTERNAL_CACHE_RETENTION_CONTRACT_REQUIRED")
+                cache = ExternalCache(
+                    PROJECT_ROOT, job_policy.job, min(job_policy.max_bytes, rule.max_bytes),
+                    min(job_policy.max_file_count, rule.max_files), rule.retention_seconds,
+                )
+                try:
+                    external["result"] = (cache.reclaim_expired_before_child(exclusive_lock_fd=fd)
+                                          if args.execute else cache.sample(enforce_retention=False))
+                finally:
+                    cache.close()
+    except Exception as error:
+        stage["error"] = {"type": type(error).__name__, "reason": str(error)}
+        if args.include_external_cache and stage is project:
+            external["error"] = {"reason": "PROJECT_RECLAIM_FAILED_EXTERNAL_SKIPPED"}
+    payload = ({"project": project, "external": external} if args.include_external_cache
+               else project.get("result", project))
+    print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+    return 1 if "error" in project or "error" in external else 0
 
 
 def validate_isolated_root(
@@ -256,9 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2 if decision.triggered else 0
     if args.action == "reclaim":
-        result = reclaim_allowlisted(PROJECT_ROOT, rules, execute=args.execute)
-        print(json.dumps(asdict(result), ensure_ascii=False, sort_keys=True))
-        return 0
+        return _reclaim(args, job_policy, rules)
     validation_only = args.action == "validate-run"
     validation_context = None
     trusted_entrypoint = None
