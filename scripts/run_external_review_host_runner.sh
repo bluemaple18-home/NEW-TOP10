@@ -7,7 +7,7 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 # 原 browser CLI 沿既有 host AppleScript；不啟用無人 review 排程。
 
 cd "$(dirname "$0")/.."
-PROJECT_DIR=$(pwd)
+PROJECT_DIR=$(pwd -P)
 
 PYTHON_BIN="${TOP10_DAILY_PYTHON:-$PROJECT_DIR/.venv/bin/python}"
 # 只使用既有環境；缺 Python 時不可由 uv 建立或同步環境。
@@ -59,6 +59,8 @@ except (OSError, RuntimeError, ValueError) as exc:
 ' "$ARTIFACTS_DIR" "$LOG_DIR" "$LOCK_DIR" "$OUTPUT_ROOT" "$LOG_FILE" "$LOCK_PID_FILE"
   mkdir -p "$OUTPUT_ROOT" "$(dirname "$LOCK_DIR")"
   export TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT="$OUTPUT_ROOT"
+else
+  export TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT="$ARTIFACTS_DIR/external_review"
 fi
 mkdir -p "$LOG_DIR"
 

@@ -6,7 +6,7 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 cd "$(dirname "$0")/.."
-PROJECT_DIR=$(pwd)
+PROJECT_DIR=$(pwd -P)
 
 PYTHON_BIN="${TOP10_DAILY_PYTHON:-$PROJECT_DIR/.venv/bin/python}"
 if [ ! -x "$PYTHON_BIN" ]; then
@@ -15,6 +15,16 @@ fi
 
 RUN_DATE="${TOP10_RUN_DATE:-$(date +%F)}"
 LOG_DIR="$PROJECT_DIR/logs"
+if [ -z "${TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT:-}" ]; then
+  ARTIFACTS_DIR="$PROJECT_DIR/artifacts"
+  REVIEW_ROOT="$ARTIFACTS_DIR/external_review"
+  if [ ! -d "$ARTIFACTS_DIR" ] || [ "$(cd "$ARTIFACTS_DIR" && pwd -P)" != "$ARTIFACTS_DIR" ] || [ -L "$REVIEW_ROOT" ]; then
+    echo "external review preflight requires canonical artifacts root" >&2
+    exit 64
+  fi
+  mkdir -p "$REVIEW_ROOT"
+  export TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT="$REVIEW_ROOT"
+fi
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/external_review_provider_preflight_$(date +%Y%m%d).log"
 

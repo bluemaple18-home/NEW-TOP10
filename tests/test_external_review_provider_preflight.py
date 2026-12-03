@@ -169,6 +169,34 @@ class ExternalReviewProviderPreflightTest(unittest.TestCase):
             payload["ProgramArguments"],
         )
 
+    def test_default_launch_wrappers_set_canonical_review_output_root(self) -> None:
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        wrappers = ("run_external_review_provider_preflight.sh", "run_external_review_host_runner.sh")
+        for wrapper in wrappers:
+            with self.subTest(wrapper=wrapper), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "scripts").mkdir()
+                (root / "artifacts").mkdir()
+                launcher = root / "scripts" / wrapper
+                launcher.write_bytes((scripts / wrapper).read_bytes())
+                fake = root / "fake-python"
+                fake.write_text(
+                    '#!/bin/bash\nprintf "adapter-output=%s\\n" "${TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT:-}"\n'
+                )
+                fake.chmod(0o700)
+                env = {key: value for key, value in os.environ.items()
+                       if not key.startswith("TOP10_EXTERNAL_REVIEW_")}
+                env.update(TOP10_DAILY_PYTHON=str(fake), TOP10_RUN_DATE="2026-12-04")
+                result = subprocess.run(
+                    ["/bin/bash", str(launcher)], env=env, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                log, = (root / "logs").glob("*.log")
+                self.assertIn(
+                    f"adapter-output={root / 'artifacts' / 'external_review'}",
+                    log.read_text().splitlines(),
+                )
+
     def test_browser_probe_requires_explicit_existing_output_root(self) -> None:
         for script_name in ("review_chatgpt_chrome.sh", "review_gemini_chrome.sh"):
             completed = self.probe_config(script_name, {"TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT": ""})
