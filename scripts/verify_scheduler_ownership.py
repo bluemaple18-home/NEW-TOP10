@@ -15,7 +15,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DAILY_LABEL = "com.new-top10.daily"
 DAILY_CRON_MARKERS = ("scripts/run_daily.sh", "scripts/run_daily_publish.sh")
 EXPECTED_DAILY_START_CALENDAR_KEYS = {"Weekday", "Hour", "Minute"}
-EXPECTED_DAILY_START_CALENDAR = tuple({"Weekday": weekday, "Hour": 17, "Minute": 30} for weekday in range(1, 6))
+EXPECTED_DAILY_START_CALENDAR = tuple({"Weekday": weekday, "Hour": 20, "Minute": 5} for weekday in range(1, 6))
 
 
 class OwnershipReport(TypedDict):
@@ -96,7 +96,7 @@ def verify_repo_owner() -> OwnershipReport:
             "status": "GO",
             "launchd_owner": True,
             "cron_owner": False,
-            "message": "repo daily plist 指向 scripts/run_daily_publish.sh，且只排週一至週五 17:30。",
+            "message": "repo daily plist 指向 scripts/run_daily_publish.sh，且只排週一至週五 20:05。",
         }
     return {
         "status": "NO-GO",
@@ -128,7 +128,7 @@ def validate_repo_daily_plist(payload: dict[str, Any]) -> list[str]:
         for item in intervals
     ]
     if actual != expected:
-        errors.append(f"StartCalendarInterval must be Monday-Friday 17:30, got {actual}")
+        errors.append(f"StartCalendarInterval must be Monday-Friday 20:05, got {actual}")
     return errors
 
 

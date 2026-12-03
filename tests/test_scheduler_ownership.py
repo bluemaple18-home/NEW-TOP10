@@ -78,11 +78,38 @@ class SchedulerOwnershipTests(unittest.TestCase):
         self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
         self.assertIn("SCHEDULER_OWNERSHIP_GO", completed.stdout)
 
-    def test_repo_daily_plist_is_weekday_only_at_1730(self) -> None:
+    def test_repo_daily_plist_is_weekday_only_at_2005(self) -> None:
         plist = PROJECT_ROOT / "scripts" / "com.new-top10.daily.plist"
         payload = plistlib.loads(plist.read_bytes())
         self.assertEqual([], validate_repo_daily_plist(payload))
         self.assertEqual(list(EXPECTED_DAILY_START_CALENDAR), payload["StartCalendarInterval"])
+
+    def test_review_starts_after_daily_on_the_same_weekdays(self) -> None:
+        daily = plistlib.loads((PROJECT_ROOT / "scripts/com.new-top10.daily.plist").read_bytes())
+        review = plistlib.loads((PROJECT_ROOT / "scripts/com.new-top10.external-review.plist").read_bytes())
+
+        review_intervals = review["StartCalendarInterval"]
+        self.assertEqual(
+            [{"Weekday": day, "Hour": 20, "Minute": 30} for day in range(1, 6)],
+            review_intervals,
+        )
+        daily_by_day = {
+            slot["Weekday"]: (slot["Hour"], slot["Minute"])
+            for slot in daily["StartCalendarInterval"]
+        }
+        for slot in review_intervals:
+            self.assertGreater((slot["Hour"], slot["Minute"]), daily_by_day[slot["Weekday"]])
+        self.assertIs(review["RunAtLoad"], False)
+        self.assertEqual(
+            [
+                "/bin/bash",
+                "__PROJECT_DIR__/scripts/run_with_storage_guard.sh",
+                "external-review",
+                "/bin/bash",
+                "__PROJECT_DIR__/scripts/run_external_review_host_runner.sh",
+            ],
+            review["ProgramArguments"],
+        )
 
     def test_repo_daily_plist_rejects_wildcard_daily_calendar(self) -> None:
         payload = {
@@ -119,6 +146,7 @@ class SchedulerOwnershipTests(unittest.TestCase):
         environment = os.environ | {
             "TOP10_RUNTIME_CHECKOUT": str(PROJECT_ROOT),
             "TOP10_RUNTIME_COMMIT": head,
+            "TOP10_RUNTIME_ENV": str(PROJECT_ROOT / ".venv"),
         }
         completed = subprocess.run(
             ["bash", "scripts/setup_launchd.sh"],
