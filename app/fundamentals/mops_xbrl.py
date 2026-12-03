@@ -10,6 +10,10 @@ from datetime import date, datetime, timezone
 from html import unescape
 from pathlib import Path
 import re
+import os
+import uuid
+
+from app.data.fundamental_repository import _defer_interrupts
 from typing import Any, Iterable
 from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
@@ -116,27 +120,87 @@ def completed_periods(start_period: str, end_period: str) -> list[str]:
     ]
 
 
-def download_xbrl_zip(period: str, destination_dir: Path, timeout_seconds: int = 180) -> Path:
-    """下載單季官方 XBRL ZIP；已存在且可開啟時直接重用。"""
-
-    destination_dir.mkdir(parents=True, exist_ok=True)
+def download_xbrl_zip(
+    period: str, destination_dir: Path, timeout_seconds: int = 180, *,
+    directory_fd: int | None = None, before_write=None,
+    max_download_bytes: int = 256 * 1024**2, offline: bool = False,
+) -> Path:
+    """重用有效 ZIP；新檔有界串流、驗證後原子替換，不覆寫未完成資料。"""
+    parse_period(period)
+    if max_download_bytes <= 0:
+        raise ValueError("XBRL 下載上限必須為正值")
+    if before_write is not None:
+        before_write()
+    if directory_fd is None:
+        destination_dir.mkdir(parents=True, exist_ok=True)
     destination = destination_dir / f"tifrs-{period}.zip"
-    if destination.exists() and _valid_zip(destination):
+    owned_fd = directory_fd is None
+    root_fd = os.open(destination_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) if owned_fd else directory_fd
+    temporary_name = f".{destination.name}.part-{uuid.uuid4().hex}"
+    temporary_created = False
+    response = None
+    descriptor = None
+    try:
+        try:
+            existing = os.open(destination.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=root_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            with os.fdopen(existing, "rb") as stream:
+                if _valid_zip(stream):
+                    return destination
+        if offline:
+            raise FileNotFoundError(f"離線模式缺少有效 XBRL ZIP：{period}")
+        response = requests.get(
+            mops_xbrl_download_url(period),
+            headers={"User-Agent": "Mozilla/5.0", "Referer": MOPS_XBRL_PAGE},
+            timeout=timeout_seconds, stream=True,
+        )
+        response.raise_for_status()
+        if before_write is not None:
+            before_write()
+        with _defer_interrupts():
+            descriptor = os.open(temporary_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=root_fd)
+            temporary_created = True
+        with os.fdopen(descriptor, "w+b", closefd=False) as stream:
+            total = 0
+            for chunk in response.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_download_bytes:
+                    raise ValueError("XBRL 下載超過單檔上限")
+                if before_write is not None:
+                    before_write(len(chunk))
+                stream.write(chunk)
+                stream.flush()
+            os.fsync(stream.fileno())
+            stream.seek(0)
+            if not _valid_zip(stream):
+                raise ValueError(f"MOPS {period} 回應不是有效 ZIP")
+        if before_write is not None:
+            before_write()
+        os.replace(temporary_name, destination.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        temporary_created = False
+        os.fsync(root_fd)
         return destination
-
-    response = requests.get(
-        mops_xbrl_download_url(period),
-        headers={"User-Agent": "Mozilla/5.0", "Referer": MOPS_XBRL_PAGE},
-        timeout=timeout_seconds,
-    )
-    response.raise_for_status()
-    temporary = destination.with_suffix(".zip.part")
-    temporary.write_bytes(response.content)
-    if not _valid_zip(temporary):
-        temporary.unlink(missing_ok=True)
-        raise ValueError(f"MOPS {period} 回應不是有效 ZIP")
-    temporary.replace(destination)
-    return destination
+    finally:
+        try:
+            if response is not None:
+                response.close()
+        finally:
+            try:
+                if descriptor is not None:
+                    os.close(descriptor)
+                if temporary_created:
+                    try:
+                        os.unlink(temporary_name, dir_fd=root_fd)
+                    except FileNotFoundError:
+                        pass
+            finally:
+                if owned_fd:
+                    os.close(root_fd)
 
 
 def parse_xbrl_zip(
@@ -437,6 +501,6 @@ def _valid_zip(path: Path) -> bool:
     try:
         with ZipFile(path) as archive:
             _validate_zip_resources(archive)
-            return bool(archive.namelist())
+            return bool(archive.namelist()) and archive.testzip() is None
     except (BadZipFile, OSError):
         return False

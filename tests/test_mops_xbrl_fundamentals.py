@@ -342,7 +342,8 @@ def test_download_xbrl_zip_new_download_preserves_resource_limit_diagnostic(
     source = tmp_path / "source.zip"
     with ZipFile(source, "w") as archive:
         archive.writestr(member, "A" * 2048)
-    response = SimpleNamespace(content=source.read_bytes(), raise_for_status=lambda: None)
+    response = SimpleNamespace(iter_content=lambda **kwargs: iter([source.read_bytes()]),
+                               raise_for_status=lambda: None, close=lambda: None)
 
     monkeypatch.setattr(mops_xbrl, "MAX_ZIP_MEMBER_UNCOMPRESSED_BYTES", 1024)
     monkeypatch.setattr(mops_xbrl.requests, "get", lambda *args, **kwargs: response)
