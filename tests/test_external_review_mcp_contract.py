@@ -79,7 +79,7 @@ class SingleSessionHostTests(unittest.TestCase):
                 (review / ('gemini_collect_status_' + date + '.json')).write_text('{"ok":true}')
                 return SimpleNamespace(exit_code=0, stdout='{"ok":true}', stderr='')
 
-            ns = functions('run_external_review_host_runner.py', {'run_provider', 'render_command'}, {
+            ns = functions('run_external_review_host_runner.py', {'run_provider', 'render_command', 'provider_output_version'}, {
                 'Any': Any, 'Path': Path, 'shlex': shlex,
                 'provider_defaults': lambda *args, **kwargs: {'status': 'PENDING', 'notes': []},
                 'packet_identity': lambda path: hashlib.sha256(path.read_bytes()).hexdigest(),

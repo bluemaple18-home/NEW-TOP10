@@ -280,6 +280,8 @@ def main() -> int:
                         status[provider]["status"] = "FAILED"
                         status[provider]["notes"].append(str(exc))
                     write_json(status_path, status)
+            if packet_identity(packet_path) != status["packet_identity"]:
+                raise RuntimeError("packet identity changed during parallel provider collection")
         else:
             for provider in providers:
                 if not wait_for_daily_ok(artifacts_dir, run_date, 0, args.poll_seconds, status_path, status,
@@ -613,8 +615,11 @@ def run_provider(
         if expected_packet_identity is not None and state["packet_identity"] != expected_packet_identity:
             raise RuntimeError("packet identity changed before provider submit")
         collect_status_path = review_dir / f"{provider}_collect_status_{run_date}.json"
-        before = {path: (path.stat().st_mtime_ns, file_sha256(path)) if path.is_file() else None
-                  for path in (raw_path, collect_status_path)}
+        output_paths = [raw_path, collect_status_path]
+        full_response = review_dir / f"{provider}_api_response_{run_date}.json"
+        if expected_packet_identity is not None:
+            output_paths.append(full_response)
+        before = {path: provider_output_version(path) for path in output_paths}
         if not skip_submit:
             if provider_mode in {"api", "claude"}:
                 transport = provider_transport(provider, provider_mode)
@@ -668,6 +673,12 @@ def run_provider(
             state["command"] = mask_command(command)
             result = run_command(command)
             state["exit_code"] = result.exit_code
+            after = {path: provider_output_version(path) for path in output_paths}
+            if expected_packet_identity is not None:
+                receipt_version = after[full_response]
+                if receipt_version is not None and receipt_version != before[full_response]:
+                    state["full_response_path"] = repo_relative(full_response)
+                    state["full_response_sha256"] = receipt_version[1]
             if result.exit_code != 0:
                 if native_same_session:
                     state["preflight"].update(status="FAILED", reason="native_adapter_did_not_complete")
@@ -676,9 +687,8 @@ def run_provider(
                 state["adapter_stderr"] = result.stderr[-2000:]
                 state["status"] = "FAILED"
                 return state
-            if any(not path.is_file() or (path.stat().st_mtime_ns, file_sha256(path)) == before[path]
-                   for path in before):
-                raise RuntimeError("adapter did not produce fresh raw and collect status")
+            if any(version is None or version == before[path] for path, version in after.items()):
+                raise RuntimeError("adapter did not produce fresh provider artifacts")
 
         if not raw_path.exists():
             state["status"] = "SKIPPED" if skip_submit else "FAILED"
@@ -706,9 +716,6 @@ def run_provider(
                     or receipt.get("dry_run") is not dry_run_provider_api
                     or packet_identity(packet_path) != expected_packet_identity):
                 raise RuntimeError("provider receipt does not match the approved packet and transport")
-            full_response = review_dir / f"{provider}_api_response_{run_date}.json"
-            state["full_response_path"] = repo_relative(full_response)
-            state["full_response_sha256"] = file_sha256(full_response)
 
         if skip_submit:
             previous = existing_provider_state or {}
@@ -731,6 +738,8 @@ def run_provider(
             "--out",
             str(response_path),
         ]
+        if expected_packet_identity is not None:
+            normalize.extend(["--packet-sha256", expected_packet_identity])
         run_checked(normalize)
         run_checked([python_bin(), "scripts/verify_external_review_contract.py", str(response_path)])
         if native_same_session:
@@ -743,6 +752,10 @@ def run_provider(
         state["status"] = "FAILED"
         state["notes"].append(str(exc))
         return state
+
+
+def provider_output_version(path: Path) -> tuple[int, str] | None:
+    return (path.stat().st_mtime_ns, file_sha256(path)) if path.is_file() else None
 
 
 def run_provider_preflight(*, provider: str, command_template: str) -> dict[str, Any]:

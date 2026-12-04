@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -25,6 +26,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--date", required=True)
     parser.add_argument("--raw", required=True, type=Path)
     parser.add_argument("--packet", required=True, type=Path)
+    parser.add_argument("--packet-sha256", help="送件前驗證的同一份封包 SHA-256")
     parser.add_argument("--out", required=True, type=Path)
     return parser.parse_args()
 
@@ -32,7 +34,11 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     raw_text = args.raw.read_text(encoding="utf-8")
-    packet = json.loads(args.packet.read_text(encoding="utf-8"))
+    packet_bytes = args.packet.read_bytes()
+    if args.packet_sha256 and hashlib.sha256(packet_bytes).hexdigest() != args.packet_sha256:
+        print(f"EXTERNAL_REVIEW_PACKET_IDENTITY_MISMATCH provider={args.provider}")
+        return 1
+    packet = json.loads(packet_bytes)
     result = normalize_payload(
         provider=args.provider,
         review_date=args.date,

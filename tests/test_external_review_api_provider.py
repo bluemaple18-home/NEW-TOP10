@@ -14,9 +14,11 @@ from threading import Barrier, Event
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from scripts import external_review_api_provider as api
+from scripts import normalize_external_review_response as normalizer
 from scripts.external_review_api_provider import build_dry_run_review
 from scripts.normalize_external_review_response import normalize_payload
 from scripts.verify_external_review_contract import validate
+from scripts.verify_external_review_host_runner import validate_status
 from scripts import run_external_review_host_runner as host
 from scripts.run_external_review_host_runner import run_provider
 
@@ -172,6 +174,53 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
                 self.assertEqual(1, api.main())
                 send.assert_not_called()
             self.assertFalse((Path(tmp) / "2026-11-23").exists())
+
+    def test_normalizer_refuses_packet_replaced_after_submit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packet, raw, out = (root / name for name in ("packet.json", "raw.txt", "out.json"))
+            original = sample_packet()
+            packet.write_text(json.dumps(original))
+            expected = hashlib.sha256(packet.read_bytes()).hexdigest()
+            packet.write_text(json.dumps({**original, "generated_at": "2026-11-23T12:00:00Z"}))
+            raw.write_text("{}")
+            args = ["normalize_external_review_response", "--provider", "gemini", "--date", "2026-11-23",
+                    "--packet", str(packet), "--packet-sha256", expected, "--raw", str(raw), "--out", str(out)]
+            with patch.object(sys, "argv", args), patch.object(normalizer, "normalize_payload") as normalize:
+                self.assertEqual(1, normalizer.main())
+                normalize.assert_not_called()
+            self.assertFalse(out.exists())
+
+    def test_failed_cli_response_is_archived_and_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            date = "2026-11-23"
+            out = root / "external_review" / date
+            out.mkdir(parents=True)
+            packet = out / "packet.json"
+            packet.write_text(json.dumps(sample_packet()))
+            packet_sha256 = hashlib.sha256(packet.read_bytes()).hexdigest()
+            receipt = out / f"claude_api_response_{date}.json"
+
+            def fail_after_collect(command):
+                receipt.write_text('{"is_error": true}')
+                return host.CommandResult(command, 1, "", "fixture rejected model")
+
+            with patch.object(host, "run_command", side_effect=fail_after_collect):
+                failed = run_provider("claude", date, packet, root, False, "claude", False, "unused",
+                                      expected_packet_identity=packet_sha256)
+
+            self.assertEqual("FAILED", failed["status"])
+            self.assertEqual(str(receipt), failed["full_response_path"])
+            status_path = root / "host_status.json"
+            status = host.initial_status(date, root, status_path, root / "host_summary.json",
+                                         ("claude", "gemini"), "claude")
+            status.update(provider_dispatch="parallel", packet_path=str(packet), packet_identity=packet_sha256,
+                          claude=failed)
+            self.assertEqual([], validate_status(status, status_path, require_success=False))
+            receipt.unlink()
+            self.assertTrue(any("claude.full_response" in error
+                                for error in validate_status(status, status_path, require_success=False)))
 
     def test_dry_run_review_matches_external_review_contract(self) -> None:
         packet = sample_packet()

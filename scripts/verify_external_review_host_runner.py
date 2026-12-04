@@ -92,6 +92,12 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
     if manifest_path and payload.get("manifest_refused") is not True:
         errors.append("manifest_path exists but manifest_refused is not true")
 
+    if parallel:
+        pinned_packet = resolve_optional_path(packet_path)
+        if (pinned_packet is None or not pinned_packet.is_file()
+                or hashlib.sha256(pinned_packet.read_bytes()).hexdigest() != payload.get("packet_identity")):
+            errors.append("packet_identity: missing packet or SHA-256 mismatch")
+
     mode = payload.get("provider_mode", "browser")
     check_enum(mode, "provider_mode", set(REVIEW_PROVIDER_MODES), errors)
     for provider in review_providers(mode):
@@ -103,14 +109,19 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
         if parallel and provider_payload.get("status") == "OK":
             hashes = provider_payload.get("artifact_identity")
             hashes = hashes if isinstance(hashes, dict) else {}
-            hashes = {**hashes, "full_response": provider_payload.get("full_response_sha256")}
-            for artifact in ("raw", "response", "collect_status", "full_response"):
+            for artifact in ("raw", "response", "collect_status"):
                 path = resolve_optional_path(provider_payload.get(f"{artifact}_path"))
                 if (not hashes.get(artifact) or path is None or not path.is_file()
                         or hashlib.sha256(path.read_bytes()).hexdigest() != hashes[artifact]):
                     errors.append(f"{provider}.{artifact}: missing artifact or SHA-256 mismatch")
             if provider_payload.get("packet_identity") != payload.get("packet_identity"):
                 errors.append(f"{provider}.packet_identity: mismatch with the shared packet")
+        if parallel and (provider_payload.get("status") == "OK"
+                         or "full_response_path" in provider_payload or "full_response_sha256" in provider_payload):
+            full_response = resolve_optional_path(provider_payload.get("full_response_path"))
+            if (full_response is None or not full_response.is_file()
+                    or hashlib.sha256(full_response.read_bytes()).hexdigest() != provider_payload.get("full_response_sha256")):
+                errors.append(f"{provider}.full_response: missing receipt or SHA-256 mismatch")
     return errors
 
 
