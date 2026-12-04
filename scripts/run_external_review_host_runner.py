@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,6 +140,18 @@ def main() -> int:
         if not expected or not pinned_packet.is_file() or packet_identity(pinned_packet) != expected:
             print("EXTERNAL_REVIEW_PACKET_PIN_REQUIRED existing exact-byte status required", file=sys.stderr)
             return 1
+        if previous_status.get("provider_dispatch") == "parallel":
+            # 已封存的雙路回件只重驗原件，保留個別回件與當輪狀態。
+            if previous_status.get("provider_mode") != args.provider_mode or set(providers) != set(expected_providers):
+                print("EXTERNAL_REVIEW_ARCHIVE_PROVIDER_MISMATCH", file=sys.stderr)
+                return 1
+            result = run_command([python_bin(), "scripts/verify_external_review_host_runner.py",
+                                  "--status", str(status_path)])
+            if result.stdout:
+                print(result.stdout)
+            if result.stderr:
+                print(result.stderr, file=sys.stderr)
+            return 0 if result.exit_code == 0 and previous_status.get("status") == "OK" else 1
     started_at = datetime.now(timezone.utc).isoformat()
 
     status = initial_status(run_date, artifacts_dir, status_path, host_summary_path, providers, args.provider_mode)
@@ -232,10 +245,8 @@ def main() -> int:
             metrics={"packet_verified": True, "manifest_refused": True, "daily_status_source": status.get("daily_status_source")},
         )
 
-        for provider in providers:
-            if not wait_for_daily_ok(artifacts_dir, run_date, 0, args.poll_seconds, status_path, status, allow_existing_daily_artifacts=False):
-                raise RuntimeError("Daily or confirmed Discord identity changed before provider submit")
-            provider_status = run_provider(
+        def collect_provider(provider: str, packet_pin: str | None = None) -> dict[str, Any]:
+            return run_provider(
                 provider=provider,
                 run_date=run_date,
                 packet_path=packet_path,
@@ -245,17 +256,46 @@ def main() -> int:
                 dry_run_provider_api=args.dry_run_provider_api,
                 command_template=args.chatgpt_command if provider == "chatgpt" else args.gemini_command,
                 existing_provider_state=previous_status.get(provider),
+                expected_packet_identity=packet_pin,
             )
-            status[provider] = provider_status
+
+        if args.provider_mode == "claude" and len(providers) == 2 and not args.skip_provider_submit:
+            delivery = status.get("discord_delivery")
+            if (not wait_for_daily_ok(artifacts_dir, run_date, 0, args.poll_seconds, status_path, status,
+                                      allow_existing_daily_artifacts=False)
+                    or status.get("discord_delivery") != delivery):
+                raise RuntimeError("Daily or confirmed Discord identity changed before provider submit")
+
+            # 兩家各自寫自己的回件，主程序按完成順序更新同一份 host 狀態。
+            status["provider_dispatch"] = "parallel"
             write_json(status_path, status)
-            if provider_status.get("status") != "OK":
-                # 送件狀態可能未知；本輪停止後續 provider，禁止以另一送件掩蓋失敗。
-                break
+            with ThreadPoolExecutor(max_workers=len(providers), thread_name_prefix="top10-review") as executor:
+                futures = {executor.submit(collect_provider, provider, status["packet_identity"]): provider
+                           for provider in providers}
+                for future in as_completed(futures):
+                    provider = futures[future]
+                    try:
+                        status[provider] = future.result()
+                    except Exception as exc:
+                        status[provider]["status"] = "FAILED"
+                        status[provider]["notes"].append(str(exc))
+                    write_json(status_path, status)
+        else:
+            for provider in providers:
+                if not wait_for_daily_ok(artifacts_dir, run_date, 0, args.poll_seconds, status_path, status,
+                                         allow_existing_daily_artifacts=False):
+                    raise RuntimeError("Daily or confirmed Discord identity changed before provider submit")
+                status[provider] = collect_provider(provider)
+                write_json(status_path, status)
+                if status[provider].get("status") != "OK":
+                    break
 
         current_ok = [name for name in providers if status[name]["status"] == "OK"]
         if set(current_ok) != set(expected_providers):
             # 不重讀舊成功摘要；失敗只寫本次 host 狀態，保留舊外部證據。
             status["status"] = "PARTIAL" if current_ok else "FAILED"
+            if status.get("provider_dispatch") == "parallel":
+                status["summary_path"] = None
             status["notes"].append("summary withheld: both providers must verify the current packet")
             write_json(status_path, status)
             write_host_summary(host_summary_path, status, None)
@@ -559,6 +599,7 @@ def run_provider(
     dry_run_provider_api: bool,
     command_template: str,
     existing_provider_state: dict[str, Any] | None = None,
+    expected_packet_identity: str | None = None,
 ) -> dict[str, Any]:
     state = provider_defaults(provider, run_date, artifacts_dir, enabled=True)
     review_dir = artifacts_dir / "external_review" / run_date
@@ -569,6 +610,8 @@ def run_provider(
 
     try:
         state["packet_identity"] = packet_identity(packet_path)
+        if expected_packet_identity is not None and state["packet_identity"] != expected_packet_identity:
+            raise RuntimeError("packet identity changed before provider submit")
         collect_status_path = review_dir / f"{provider}_collect_status_{run_date}.json"
         before = {path: (path.stat().st_mtime_ns, file_sha256(path)) if path.is_file() else None
                   for path in (raw_path, collect_status_path)}
@@ -591,6 +634,8 @@ def run_provider(
                 ]
                 if transport == "agy_cli":
                     command.append("--gemini-cli")
+                if expected_packet_identity is not None:
+                    command.extend(["--packet-sha256", expected_packet_identity])
                 if dry_run_provider_api:
                     command.append("--dry-run")
                 state["preflight"] = {
@@ -651,6 +696,19 @@ def run_provider(
             state["status"] = "FAILED"
             state["notes"].extend(artifact_errors)
             return state
+
+        if expected_packet_identity is not None:
+            receipt = read_json_if_exists(collect_status_path)
+            if (receipt.get("packet_identity") != expected_packet_identity
+                    or receipt.get("provider") != provider
+                    or receipt.get("review_date") != run_date
+                    or receipt.get("provider_mode") != provider_transport(provider, provider_mode)
+                    or receipt.get("dry_run") is not dry_run_provider_api
+                    or packet_identity(packet_path) != expected_packet_identity):
+                raise RuntimeError("provider receipt does not match the approved packet and transport")
+            full_response = review_dir / f"{provider}_api_response_{run_date}.json"
+            state["full_response_path"] = repo_relative(full_response)
+            state["full_response_sha256"] = file_sha256(full_response)
 
         if skip_submit:
             previous = existing_provider_state or {}
@@ -870,7 +928,8 @@ def write_provider_events(
     artifact_paths = []
     for state in provider_states.values():
         if isinstance(state, dict):
-            artifact_paths.extend([state.get("raw_path"), state.get("response_path"), state.get("collect_status_path")])
+            artifact_paths.extend([state.get("raw_path"), state.get("response_path"),
+                                   state.get("collect_status_path"), state.get("full_response_path")])
     write_status_event(
         artifacts_dir=artifacts_dir,
         run_id=run_id,

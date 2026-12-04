@@ -113,9 +113,9 @@ repo 內 `scripts/com.new-top10.daily.plist` 指向 `scripts/run_daily_publish.s
 1. 等待同日 `artifacts/automation_status.json` 為 `OK`，並確認 ranking / daily report / market context 同日存在。
 2. 產生並驗證 `artifacts/external_review/YYYY-MM-DD/review_packet_YYYY-MM-DD.json`。
 3. 明確拒送 `review_packet_manifest_YYYY-MM-DD.json`；manifest 只留本機 lineage。
-4. 確認 Claude Code 登入與 Antigravity CLI 上的 Gemini 模型後，呼叫 `scripts/external_review_api_provider.py`。供應商失敗或回覆無法解析時寫入 host status / ops progress，排程沒有瀏覽器備援。
+4. 確認 Claude Code 登入與 Antigravity CLI 上的 Gemini 模型後，並行提交同一份封包，兩路各自呼叫 `scripts/external_review_api_provider.py`。供應商失敗或回覆無法解析時寫入 host status / ops progress，排程沒有瀏覽器備援。
 5. 保存 raw response 後由 Top10 repo 執行 `normalize_external_review_response.py` 與 `verify_external_review_contract.py`。
-6. 建立並驗證 `external_review_summary_YYYY-MM-DD.json`；單一 provider 成功時保留 `PARTIAL` 與 `needs_human_review=true`。
+6. 兩家回件都通過後，建立並驗證 `external_review_summary_YYYY-MM-DD.json`。若只有一家通過，保存回件及各自的狀態，當輪標為 `PARTIAL`。
 7. 寫出 `artifacts/host_runner/YYYY-MM-DD/host_runner_status_YYYY-MM-DD.json` 與 `host_runner_summary_YYYY-MM-DD.json`。
 8. 交接給 Fog Map Bot，由 Fog Map Bot 挑下一輪研究隊列並呼叫 Autonomous Research Worker Bot 跑每日研究 quota。
 9. 研究 worker 成功後刷新並驗證 `artifacts/research_map/research_fog_map_latest.json` 與 `artifacts/research_map/index.html`，同時寫入 `research_worker` 與 `fog_map` harness event。迷霧頁面主星圖只承載完成度與星星點亮；同頁底部承載候選策略隊列、研究團隊 Console、證據閘門與需要 PM 決策的事項。

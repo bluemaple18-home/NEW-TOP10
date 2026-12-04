@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ from external_review_provider_contract import (
     CLAUDE_REVIEW_MODEL, GEMINI_CLI_REVIEW_MODEL, SUPPORTED_REVIEW_PROVIDERS,
 )
 from rewrite_clawd_publish_message_llm import DEFAULT_ENV_FILE, load_env_file, split_values
+from verify_external_review_packet import validate_packet
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +41,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--provider", required=True, choices=PROVIDERS)
     parser.add_argument("--date", required=True)
     parser.add_argument("--packet", required=True, type=Path)
+    parser.add_argument("--packet-sha256", help="與共用送件封包核對的 SHA-256")
     parser.add_argument("--artifacts-dir", default=Path("artifacts/external_review"), type=Path)
     parser.add_argument("--gemini-cli", action="store_true", help="Gemini 使用已登入的 Antigravity CLI")
     parser.add_argument("--dry-run", action="store_true", help="不外送，產生可驗證的 reviewer 測試回覆")
@@ -55,7 +58,16 @@ def main() -> int:
         transport = "agy_cli"
     packet_path = resolve_project_path(args.packet)
     artifacts_dir = resolve_project_path(args.artifacts_dir)
-    packet = json.loads(packet_path.read_text(encoding="utf-8"))
+    packet_bytes = packet_path.read_bytes()
+    packet_identity = hashlib.sha256(packet_bytes).hexdigest()
+    if args.packet_sha256 and packet_identity != args.packet_sha256:
+        print("EXTERNAL_REVIEW_PACKET_IDENTITY_MISMATCH", file=sys.stderr)
+        return 1
+    packet = json.loads(packet_bytes)
+    if args.packet_sha256 or transport in {"claude_cli", "agy_cli"}:
+        if validate_packet(packet) or packet.get("packet_date") != args.date:
+            print("EXTERNAL_REVIEW_PACKET_NOT_SENDABLE", file=sys.stderr)
+            return 1
     review_dir = artifacts_dir / args.date
     review_dir.mkdir(parents=True, exist_ok=True)
 
@@ -72,6 +84,7 @@ def main() -> int:
         "provider_mode": transport,
         "dry_run": bool(args.dry_run),
         "packet_path": repo_relative(packet_path),
+        "packet_identity": packet_identity,
         "raw_path": repo_relative(raw_path),
         "full_response_path": repo_relative(full_response_path),
         "status": "RUNNING",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from threading import Barrier, Event
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
@@ -106,6 +108,70 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
                 self.assertEqual(1, host.main())
                 run.assert_not_called()
             self.assertFalse((Path(tmp) / "host_runner").exists())
+
+    def test_cli_pair_dispatches_together_and_saves_each_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifacts = Path(tmp).resolve()
+            date = "2026-11-23"
+            review_dir = artifacts / "external_review" / date
+            review_dir.mkdir(parents=True)
+            packet = review_dir / f"review_packet_{date}.json"
+            packet.write_text(json.dumps(sample_packet()))
+            packet_sha256 = hashlib.sha256(packet.read_bytes()).hexdigest()
+            both_started = Barrier(2)
+            failure_saved = Event()
+            real_write = host.write_json
+
+            def collect(**kwargs):
+                provider = kwargs["provider"]
+                self.assertEqual(kwargs["expected_packet_identity"], packet_sha256)
+                both_started.wait(timeout=8)
+                if provider == "claude":
+                    raise RuntimeError("fixture provider failed")
+                self.assertTrue(failure_saved.wait(timeout=8), "應先保存 Claude 的失敗回執")
+                raw = review_dir / f"gemini_raw_{date}.txt"
+                raw.write_text("Gemini 的獨立回件")
+                return {"status": "OK", "raw_path": str(raw), "notes": []}
+
+            def record(path, payload):
+                real_write(path, payload)
+                if (path.name.startswith("host_runner_status_")
+                        and payload["claude"]["status"] == "FAILED"):
+                    failure_saved.set()
+
+            args = ["run_external_review_host_runner", "--date", date, "--artifacts-dir", str(artifacts),
+                    "--provider-mode", "claude", "--dry-run-provider-api", "--skip-fog-map-handoff"]
+            with (
+                patch.object(sys, "argv", args),
+                patch.object(host, "wait_for_daily_ok", return_value=True),
+                patch.object(host, "run_checked") as run,
+                patch.object(host, "run_provider", side_effect=collect) as providers,
+                patch.object(host, "write_json", side_effect=record),
+            ):
+                self.assertEqual(1, host.main())
+
+            self.assertEqual({"claude", "gemini"}, {call.kwargs["provider"] for call in providers.call_args_list})
+            self.assertEqual(2, providers.call_count)
+            self.assertEqual(1, run.call_count)
+            result = json.loads((artifacts / "host_runner" / date / f"host_runner_status_{date}.json").read_text())
+            self.assertEqual("parallel", result["provider_dispatch"])
+            self.assertEqual("PARTIAL", result["status"])
+            self.assertEqual("FAILED", result["claude"]["status"])
+            self.assertEqual("OK", result["gemini"]["status"])
+            self.assertIsNone(result["summary_path"])
+            self.assertTrue(Path(result["gemini"]["raw_path"]).is_file())
+
+    def test_cli_adapter_refuses_a_changed_packet_before_submit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "packet.json"
+            path.write_text(json.dumps(sample_packet()))
+            args = ["external_review_api_provider", "--provider", "gemini", "--gemini-cli",
+                    "--date", "2026-11-23", "--packet", str(path), "--packet-sha256", "0" * 64,
+                    "--artifacts-dir", tmp]
+            with patch.object(sys, "argv", args), patch.object(api, "call_gemini_cli") as send:
+                self.assertEqual(1, api.main())
+                send.assert_not_called()
+            self.assertFalse((Path(tmp) / "2026-11-23").exists())
 
     def test_dry_run_review_matches_external_review_contract(self) -> None:
         packet = sample_packet()

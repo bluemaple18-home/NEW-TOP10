@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,7 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
     if payload.get("host_runner_status_path") != expected_status:
         errors.append(f"host_runner_status_path: expected {expected_status}, got {payload.get('host_runner_status_path')}")
 
+    parallel = payload.get("provider_dispatch") == "parallel"
     if payload.get("status") in {"OK", "PARTIAL"}:
         if payload.get("daily_status_ok") is not True:
             errors.append("daily_status_ok: must be true for OK/PARTIAL")
@@ -75,9 +77,13 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
             errors.append("packet_verified: must be true for OK/PARTIAL")
         if payload.get("manifest_refused") is not True:
             errors.append("manifest_refused: must be true for OK/PARTIAL")
-        if payload.get("summary_verified") is not True:
-            errors.append("summary_verified: must be true for OK/PARTIAL")
-        check_existing_path(payload.get("summary_path"), "summary_path", errors)
+        if parallel and payload["status"] == "PARTIAL":
+            if payload.get("summary_verified") is not False or payload.get("summary_path") is not None:
+                errors.append("summary: must be withheld for a partial provider pair")
+        else:
+            if payload.get("summary_verified") is not True:
+                errors.append("summary_verified: must be true for a completed review")
+            check_existing_path(payload.get("summary_path"), "summary_path", errors)
 
     manifest_path = str(payload.get("manifest_path") or "")
     packet_path = str(payload.get("packet_path") or "")
@@ -94,6 +100,17 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
             errors.append(f"{provider}: must be object")
             continue
         validate_provider(provider, provider_payload, errors)
+        if parallel and provider_payload.get("status") == "OK":
+            hashes = provider_payload.get("artifact_identity")
+            hashes = hashes if isinstance(hashes, dict) else {}
+            hashes = {**hashes, "full_response": provider_payload.get("full_response_sha256")}
+            for artifact in ("raw", "response", "collect_status", "full_response"):
+                path = resolve_optional_path(provider_payload.get(f"{artifact}_path"))
+                if (not hashes.get(artifact) or path is None or not path.is_file()
+                        or hashlib.sha256(path.read_bytes()).hexdigest() != hashes[artifact]):
+                    errors.append(f"{provider}.{artifact}: missing artifact or SHA-256 mismatch")
+            if provider_payload.get("packet_identity") != payload.get("packet_identity"):
+                errors.append(f"{provider}.packet_identity: mismatch with the shared packet")
     return errors
 
 
