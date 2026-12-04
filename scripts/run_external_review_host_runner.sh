@@ -102,17 +102,12 @@ ARGS=(
   --skip-ops-report
 )
 
-PROVIDER_MODE="${TOP10_EXTERNAL_REVIEW_PROVIDER_MODE:-browser}"
+PROVIDER_MODE="claude"
 ARGS+=(--provider-mode "$PROVIDER_MODE")
 
 if [ "${TOP10_EXTERNAL_REVIEW_DRY_RUN_PROVIDER_API:-0}" = "1" ]; then
   ARGS+=(--dry-run-provider-api)
 fi
-
-CHATGPT_URL_PART="${TOP10_CHATGPT_URL_PART:-chatgpt.com/g/g-p-6a27bb719e708191bd6eefae64c7c08c-gu-piao/c/6a27bb97-8f80-8324-ab52-3f861a006ee3}"
-GEMINI_URL_PART="${TOP10_GEMINI_URL_PART:-gemini.google.com/app/ea58b54eef550ded}"
-export TOP10_CHATGPT_URL_PART="$CHATGPT_URL_PART"
-export TOP10_GEMINI_URL_PART="$GEMINI_URL_PART"
 
 if [ "${TOP10_EXTERNAL_REVIEW_SKIP_PROVIDER_SUBMIT:-0}" = "1" ]; then
   ARGS+=(--skip-provider-submit)
@@ -140,8 +135,6 @@ echo "skip_provider_submit: ${TOP10_EXTERNAL_REVIEW_SKIP_PROVIDER_SUBMIT:-0}" | 
 echo "allow_existing_daily_artifacts: ${TOP10_EXTERNAL_REVIEW_ALLOW_EXISTING_DAILY_ARTIFACTS:-0}" | tee -a "$LOG_FILE"
 echo "skip_fog_map_handoff: ${TOP10_SKIP_FOG_MAP_HANDOFF:-0}" | tee -a "$LOG_FILE"
 echo "skip_research_quota: ${TOP10_SKIP_RESEARCH_QUOTA:-0}" | tee -a "$LOG_FILE"
-echo "chatgpt_url_part: $CHATGPT_URL_PART" | tee -a "$LOG_FILE"
-echo "gemini_url_part: $GEMINI_URL_PART" | tee -a "$LOG_FILE"
 echo "========================================" | tee -a "$LOG_FILE"
 
 set +e

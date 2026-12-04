@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """External review API provider adapter.
 
-正式模式會呼叫 OpenAI / Gemini 官方 API；測試模式只產生合法 raw reviewer JSON，
+正式排程使用 Claude Code 與 Gemini 官方 API；測試模式只產生合法 raw reviewer JSON，
 用來驗證 host runner、normalizer、summary 與 harness event 是否已打通。
 """
 
@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +26,8 @@ from rewrite_clawd_publish_message_llm import DEFAULT_ENV_FILE, load_env_file, s
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = "external-review.v1"
 MAX_REVIEW_OUTPUT_TOKENS = 8192
+GEMINI_REVIEW_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MAX_OUTPUT_TOKENS = 6144
 PROVIDERS = SUPPORTED_REVIEW_PROVIDERS
 
 
@@ -224,19 +225,22 @@ def call_gemini(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
     api_key = api_credential("gemini")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY or GOOGLE_API_KEY missing")
-    model = os.environ.get("TOP10_GEMINI_REVIEW_MODEL", "gemini-3.5-flash").strip()
+    instructions = (
+        reviewer_instructions("gemini", review_date)
+        + " 審查請精簡，優先寫最有證據的觀察與假說，每檔仍須符合原欄位與字數要求。"
+    )
     payload = {
-        "systemInstruction": {"parts": [{"text": reviewer_instructions("gemini", review_date)}]},
+        "systemInstruction": {"parts": [{"text": instructions}]},
         "contents": [{"role": "user", "parts": [{"text": review_input(packet)}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
             "responseJsonSchema": external_review_json_schema(packet),
-            "maxOutputTokens": MAX_REVIEW_OUTPUT_TOKENS,
+            "maxOutputTokens": GEMINI_MAX_OUTPUT_TOKENS,
+            "thinkingConfig": {"thinkingLevel": "LOW"},
         },
     }
-    model_path = urllib.parse.quote(model, safe="")
     return post_json(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model_path}:generateContent",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_REVIEW_MODEL}:generateContent",
         payload,
         headers={"x-goog-api-key": api_key},
     )

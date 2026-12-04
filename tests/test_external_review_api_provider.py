@@ -48,8 +48,10 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
         ):
             api.call_gemini("2026-12-03", sample_packet())
         url, payload = request.call_args.args
-        self.assertTrue(url.endswith("/gemini-3.5-flash:generateContent"))
+        self.assertTrue(url.endswith("/gemini-3.5-flash-lite:generateContent"))
         config = payload["generationConfig"]
+        self.assertEqual({"thinkingLevel": "LOW"}, config["thinkingConfig"])
+        self.assertEqual(6144, config["maxOutputTokens"])
         self.assertEqual("application/json", config["responseMimeType"])
         self.assertIn("grounding_proof", config["responseJsonSchema"]["required"])
 

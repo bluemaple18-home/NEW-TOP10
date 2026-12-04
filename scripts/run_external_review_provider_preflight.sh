@@ -1,5 +1,5 @@
 #!/bin/bash
-# 外部 review provider 健康檢查：只 probe 瀏覽器，不送 packet。
+# 外部 review 檢查 Claude Code 登入與 Gemini API 憑證，不送封包。
 
 set -euo pipefail
 
@@ -28,20 +28,14 @@ fi
 mkdir -p "$LOG_DIR"
 LOG_FILE="$LOG_DIR/external_review_provider_preflight_$(date +%Y%m%d).log"
 
-CHATGPT_URL_PART="${TOP10_CHATGPT_URL_PART:-chatgpt.com/g/g-p-6a27bb719e708191bd6eefae64c7c08c-gu-piao/c/6a27bb97-8f80-8324-ab52-3f861a006ee3}"
-GEMINI_URL_PART="${TOP10_GEMINI_URL_PART:-gemini.google.com/app/ea58b54eef550ded}"
-export TOP10_CHATGPT_URL_PART="$CHATGPT_URL_PART"
-export TOP10_GEMINI_URL_PART="$GEMINI_URL_PART"
-
 echo "========================================" | tee -a "$LOG_FILE"
 echo "external review provider preflight start - $(date)" | tee -a "$LOG_FILE"
 echo "run_date: $RUN_DATE" | tee -a "$LOG_FILE"
-echo "chatgpt_url_part: $CHATGPT_URL_PART" | tee -a "$LOG_FILE"
-echo "gemini_url_part: $GEMINI_URL_PART" | tee -a "$LOG_FILE"
+echo "provider_mode: claude" | tee -a "$LOG_FILE"
 echo "========================================" | tee -a "$LOG_FILE"
 
 set +e
-"$PYTHON_BIN" scripts/preflight_external_review_providers.py --date "$RUN_DATE" >> "$LOG_FILE" 2>&1
+"$PYTHON_BIN" scripts/preflight_external_review_providers.py --date "$RUN_DATE" --provider-mode claude >> "$LOG_FILE" 2>&1
 EXIT_CODE=$?
 set -e
 

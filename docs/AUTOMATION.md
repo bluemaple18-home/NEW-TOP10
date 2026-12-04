@@ -5,7 +5,7 @@
 本系統提供完整的自動化功能，讓選股系統能夠無人值守運作：
 
 - 📊 **每日自動執行** (17:30): ETL 資料更新 + Agent B 選股 + Clawd-ready payload
-- 🧪 **每日外部 review host runner** (17:50): daily OK 後產安全 packet，交由 provider adapter 收 raw，再回 repo 驗證與合併
+- 🧪 **平日外部 Review**（20:30）在 Daily 成功後把安全封包交給 Claude Code 和 Gemini API，回收原文並驗證。
 - 🔧 **每日漂移監控** (02:00): PSI 檢查；模型重訓改為手動或週期任務
 - 🔎 **每月 reference 維護** (每月 1 日 03:30): 概念股 / 產業 / 供應鏈來源 probe + import
 - 📈 **PSI 漂移監控**: 自動偵測特徵分佈變化
@@ -69,7 +69,7 @@ tail -f logs/launchd_retrain.log
 # 唯讀檢查 daily scheduler 是否只有 launchd owner
 .venv/bin/python scripts/verify_scheduler_ownership.py
 
-# 不觸發 browser submit，只驗 external review host runner 的 partial / skip 證據格式
+# 不送件，只驗 external review host runner 的 partial / skip 證據格式
 TOP10_EXTERNAL_REVIEW_SKIP_PROVIDER_SUBMIT=1 bash scripts/run_external_review_host_runner.sh
 .venv/bin/python scripts/verify_external_review_host_runner.py --status artifacts/host_runner/YYYY-MM-DD/host_runner_status_YYYY-MM-DD.json --require-success
 ```
@@ -108,16 +108,12 @@ TOP10_EXTERNAL_REVIEW_SKIP_PROVIDER_SUBMIT=1 bash scripts/run_external_review_ho
 repo 內 `scripts/com.new-top10.daily.plist` 指向 `scripts/run_daily_publish.sh`。若只要產生日報與 Clawd-ready payload、不 live send，請手動跑 `scripts/run_daily.sh`。
 
 ### `scripts/run_external_review_host_runner.sh`
-**功能**: daily OK 後執行外部 review host harness；正式主幹使用已登入的 ChatGPT / Gemini browser adapter 收 raw response，官方 API adapter 只保留作明確切換的備援。Top10 repo 負責 packet 安全、normalize、verify、summary 與證據。
+**功能**：Daily 成功後執行外部 Review。排程固定使用 Claude Code Opus 4.8 和 Gemini Flash-Lite API，由 Top10 負責封包安全、回覆驗證和摘要。
 **流程**:
 1. 等待同日 `artifacts/automation_status.json` 為 `OK`，並確認 ranking / daily report / market context 同日存在。
 2. 產生並驗證 `artifacts/external_review/YYYY-MM-DD/review_packet_YYYY-MM-DD.json`。
 3. 明確拒送 `review_packet_manifest_YYYY-MM-DD.json`；manifest 只留本機 lineage。
-4. 呼叫 provider adapter：
-   - 預設 `TOP10_EXTERNAL_REVIEW_PROVIDER_MODE=browser`，使用 `scripts/review_chatgpt_chrome.sh` / `scripts/review_gemini_chrome.sh` 操作固定 conversation。
-   - 固定正式聊天框名稱：ChatGPT 為 `TOP10 External Review - ChatGPT PROD`；Gemini 為 `TOP10 External Review - Gemini PROD`。名稱只供人類核對，runner 仍以 exact URL marker / conversation id 防止開錯串。
-   - browser 模式會先跑 provider preflight，偵測分頁、session expired、exact conversation id、composer 與 send button；任何 provider 失敗都會 fail-loud / partial，不假成功。
-   - `TOP10_EXTERNAL_REVIEW_PROVIDER_MODE=api` 僅作明確切換的備援，由 `scripts/external_review_api_provider.py` 呼叫 OpenAI / Gemini 官方 API；缺 key、API 失敗或回覆無法解析時，一樣寫入 host status / ops progress。
+4. 確認 Claude Code 登入與 Gemini API 憑證後，呼叫 `scripts/external_review_api_provider.py`。供應商失敗或回覆無法解析時寫入 host status / ops progress，排程沒有瀏覽器備援。
 5. 保存 raw response 後由 Top10 repo 執行 `normalize_external_review_response.py` 與 `verify_external_review_contract.py`。
 6. 建立並驗證 `external_review_summary_YYYY-MM-DD.json`；單一 provider 成功時保留 `PARTIAL` 與 `needs_human_review=true`。
 7. 寫出 `artifacts/host_runner/YYYY-MM-DD/host_runner_status_YYYY-MM-DD.json` 與 `host_runner_summary_YYYY-MM-DD.json`。
@@ -125,23 +121,23 @@ repo 內 `scripts/com.new-top10.daily.plist` 指向 `scripts/run_daily_publish.s
 9. 研究 worker 成功後刷新並驗證 `artifacts/research_map/research_fog_map_latest.json` 與 `artifacts/research_map/index.html`，同時寫入 `research_worker` 與 `fog_map` harness event。迷霧頁面主星圖只承載完成度與星星點亮；同頁底部承載候選策略隊列、研究團隊 Console、證據閘門與需要 PM 決策的事項。
 10. 最後由 Ops Reporter 送工作進度頻道，回報外部 AI 差異、研究 quota、迷霧地圖狀態、候選策略隊列與下一輪 blocker。
 
-repo 內 `scripts/com.new-top10.external-review.plist` 預設 17:50 執行 `scripts/run_external_review_host_runner.sh`；它會自行等 daily OK，不會在 daily 失敗時送出外部 review。迷霧地圖與每日研究 quota 不再另開排程，改由這條 harness handoff 負責；需要暫停整段可設 `TOP10_SKIP_FOG_MAP_HANDOFF=1`，只除錯地圖可設 `TOP10_SKIP_RESEARCH_QUOTA=1`，但正式排程不應長期跳過。
+repo 內 `scripts/com.new-top10.external-review.plist` 安排在平日 20:30 執行 `scripts/run_external_review_host_runner.sh`；它會自行等 daily OK，不會在 daily 失敗時送出外部 review。迷霧地圖與每日研究 quota 不再另開排程，改由這條 harness handoff 負責；需要暫停整段可設 `TOP10_SKIP_FOG_MAP_HANDOFF=1`，只除錯地圖可設 `TOP10_SKIP_RESEARCH_QUOTA=1`，但正式排程不應長期跳過。
 
-#### ChatGPT / Gemini 工作流分配
+#### Claude Code / Gemini 工作流分配
 
 完整契約見 `docs/architecture/external_review_workflow.md` 與 `docs/architecture/top10_harness_team.dashboard.json` 的 `external_review_workflow`。
 
 | 階段 | 負責 formal agent | 負責 harness / script | 說明 |
 | --- | --- | --- | --- |
 | 包 packet | `external_review_harness` | `com.new-top10.external-review` → `run_external_review_host_runner.py` | daily OK 後才產生 verified packet；manifest 永遠不外送。 |
-| 送 ChatGPT | `ai_review_adapter` | 同一個 host runner → `review_chatgpt_chrome.sh` | 固定 `TOP10 External Review - ChatGPT PROD`，不是獨立排程。 |
-| 送 Gemini | `ai_review_adapter` | 同一個 host runner → `review_gemini_chrome.sh` | 固定 `TOP10 External Review - Gemini PROD`，不是獨立排程。 |
+| 送 Claude | `ai_review_adapter` | 同一個 host runner → `external_review_api_provider.py` | 使用本機已登入 Claude Code，固定 Opus 4.8。 |
+| 送 Gemini | `ai_review_adapter` | 同一個 host runner → `external_review_api_provider.py` | 使用 Gemini 官方 API，固定 Flash-Lite。 |
 | 驗證與合併 | `disagreement_next_actions` | `build_external_review_summary.py` / `verify_external_review_summary.py` | 只產生分歧、人工複核與研究題目，不改 ranking。 |
 | 研究交接 | `fog_map` | `run_top10_fog_map_handoff.py` | 把外部檢核分歧變成迷霧訊號與研究 queue，並刷新同頁的候選策略隊列、研究團隊 Console、證據閘門與需要決策區。 |
 | 決策 brief | `ops_reporter` | `build_research_decision_brief.py` | 彙整外部 AI 分歧、研究 queue、模型候選中需要 PM 拍板的事項。 |
 | 工作回報 | `ops_reporter` | `build_top10_ops_progress_message.py` / `send_top10_ops_report.py` | 送工作進度頻道，回報文字必須是中文；只提示待審核數與 brief 路徑，不展開 approve/reject 決策卡。 |
 
-成功條件：ChatGPT 與 Gemini 正式 raw response 都必須至少 500 字、不得是 smoke marker，且 normalize / contract verify 通過。任何 provider 失敗都不得被補成假成功；單一 provider 成功只能是 `PARTIAL`，兩個都失敗就是 `FAILED`。
+Claude 與 Gemini 原文須通過 normalize 與 contract verify。單一 provider 成功記為 `PARTIAL`，兩個都失敗記為 `FAILED`。
 
 `scripts/build_research_decision_brief.py` 會輸出：
 
@@ -164,7 +160,7 @@ TOP10 Discord 路由檢查只驗本 repo，不掃其他共用頻道的專案設�
 - TOP10 PM 審核卡按鈕設定為約 7 天有效；卡片只保留短 fallback 提示，過期或無法使用時由 Codex 重送同一張卡，避免每張卡展開多行備援指令。
 
 ### `scripts/run_fog_research_worker.sh`
-**功能**: 受 harness 管控的 burn-down 研究 worker；launchd 每 15 分鐘觸發一次，但同一時間只允許一個 lock。每次啟動最多連跑 6 批或 2 小時，先消費本地白名單 research quota，刷新 Fog Map；若 research queue 空，會在同一個 lock 裡接著執行 representative replay drain，append run_history，重建 controlled-grid linkage，再刷新 Fog Map。它不送 ChatGPT/Gemini、不改 ranking/model、不取代 17:50 external-review handoff。
+**功能**: 受 harness 管控的 burn-down 研究 worker；launchd 每 15 分鐘觸發一次，但同一時間只允許一個 lock。每次啟動最多連跑 6 批或 2 小時，先消費本地白名單 research quota，刷新 Fog Map；若 research queue 空，會在同一個 lock 裡接著執行 representative replay drain，append run_history，重建 controlled-grid linkage，再刷新 Fog Map。外部 Review 送件和 handoff 由平日 20:30 的 host runner 負責。
 
 **防空跑與防重疊**:
 1. 使用 `logs/fog_research_worker.lock`，同一時間只允許一個 worker；高頻 launchd 觸發不會造成重疊。
@@ -218,14 +214,11 @@ TOP10_PM_RESEARCH_ENABLED=1 TOP10_PM_RESEARCH_SEND_CARDS=0 TOP10_PM_RESEARCH_DRY
 外部 review 手動驗證：
 
 ```bash
-# 真實 submit：預設 browser 主幹；需要 ChatGPT / Gemini 固定 conversation 已登入
+# 實際送件需確認 Claude Code 已登入、Gemini API 憑證有效及送件授權
 bash scripts/run_external_review_host_runner.sh
 
-# 官方 API 備援；需要 OPENAI_API_KEY 與 GEMINI_API_KEY / GOOGLE_API_KEY
-TOP10_EXTERNAL_REVIEW_PROVIDER_MODE=api bash scripts/run_external_review_host_runner.sh
-
-# 不外送，只驗證 API adapter -> raw -> normalize -> summary -> harness event
-TOP10_EXTERNAL_REVIEW_PROVIDER_MODE=api TOP10_EXTERNAL_REVIEW_DRY_RUN_PROVIDER_API=1 bash scripts/run_external_review_host_runner.sh
+# 不外送，驗證 adapter → raw → normalize → summary → harness event
+TOP10_EXTERNAL_REVIEW_DRY_RUN_PROVIDER_API=1 bash scripts/run_external_review_host_runner.sh
 
 # 不 submit，只用既有 raw 檔測 partial / summary path
 TOP10_EXTERNAL_REVIEW_SKIP_PROVIDER_SUBMIT=1 bash scripts/run_external_review_host_runner.sh

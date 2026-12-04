@@ -202,7 +202,7 @@ class ExternalReviewProviderPreflightTest(unittest.TestCase):
             payload["ProgramArguments"],
         )
 
-    def test_default_launch_wrappers_set_canonical_review_output_root(self) -> None:
+    def test_launch_wrappers_use_fixed_providers_and_canonical_review_output_root(self) -> None:
         scripts = Path(__file__).resolve().parents[1] / "scripts"
         wrappers = ("run_external_review_provider_preflight.sh", "run_external_review_host_runner.sh")
         for wrapper in wrappers:
@@ -215,11 +215,13 @@ class ExternalReviewProviderPreflightTest(unittest.TestCase):
                 fake = root / "fake-python"
                 fake.write_text(
                     '#!/bin/bash\nprintf "adapter-output=%s\\n" "${TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT:-}"\n'
+                    'printf "adapter-args=%s\\n" "$*"\n'
                 )
                 fake.chmod(0o700)
                 env = {key: value for key, value in os.environ.items()
                        if not key.startswith("TOP10_EXTERNAL_REVIEW_")}
-                env.update(TOP10_DAILY_PYTHON=str(fake), TOP10_RUN_DATE="2026-12-04")
+                env.update(TOP10_DAILY_PYTHON=str(fake), TOP10_RUN_DATE="2026-12-04",
+                           TOP10_EXTERNAL_REVIEW_PROVIDER_MODE="browser")
                 result = subprocess.run(
                     ["/bin/bash", str(launcher)], env=env, text=True, capture_output=True, check=False
                 )
@@ -229,6 +231,8 @@ class ExternalReviewProviderPreflightTest(unittest.TestCase):
                     f"adapter-output={root / 'artifacts' / 'external_review'}",
                     log.read_text().splitlines(),
                 )
+                args, = (line for line in log.read_text().splitlines() if line.startswith("adapter-args="))
+                self.assertIn("--provider-mode claude", args)
 
     def test_browser_probe_requires_explicit_existing_output_root(self) -> None:
         for script_name in ("review_chatgpt_chrome.sh", "review_gemini_chrome.sh"):
