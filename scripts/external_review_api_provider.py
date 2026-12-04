@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """External review API provider adapter.
 
-正式排程使用 Claude Code 與 Gemini 官方 API；測試模式只產生合法 raw reviewer JSON，
+正式排程使用 Claude Code 與 Google Antigravity CLI；測試模式只產生合法 raw reviewer JSON，
 用來驗證 host runner、normalizer、summary 與 harness event 是否已打通。
 """
 
@@ -13,13 +13,16 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from external_review_provider_contract import CLAUDE_REVIEW_MODEL, SUPPORTED_REVIEW_PROVIDERS
+from external_review_provider_contract import (
+    CLAUDE_REVIEW_MODEL, GEMINI_CLI_REVIEW_MODEL, SUPPORTED_REVIEW_PROVIDERS,
+)
 from rewrite_clawd_publish_message_llm import DEFAULT_ENV_FILE, load_env_file, split_values
 
 
@@ -37,12 +40,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--date", required=True)
     parser.add_argument("--packet", required=True, type=Path)
     parser.add_argument("--artifacts-dir", default=Path("artifacts/external_review"), type=Path)
-    parser.add_argument("--dry-run", action="store_true", help="不呼叫外部 API，產生可驗證 reviewer fixture")
+    parser.add_argument("--gemini-cli", action="store_true", help="Gemini 使用已登入的 Antigravity CLI")
+    parser.add_argument("--dry-run", action="store_true", help="不外送，產生可驗證的 reviewer 測試回覆")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    if args.gemini_cli and args.provider != "gemini":
+        print("GEMINI_CLI_REQUIRES_GEMINI_PROVIDER", file=sys.stderr)
+        return 1
+    transport = "claude_cli" if args.provider == "claude" else "api"
+    if args.gemini_cli:
+        transport = "agy_cli"
     packet_path = resolve_project_path(args.packet)
     artifacts_dir = resolve_project_path(args.artifacts_dir)
     packet = json.loads(packet_path.read_text(encoding="utf-8"))
@@ -59,7 +69,7 @@ def main() -> int:
         "generated_at": started_at,
         "provider": args.provider,
         "review_date": args.date,
-        "provider_mode": "claude_cli" if args.provider == "claude" else "api",
+        "provider_mode": transport,
         "dry_run": bool(args.dry_run),
         "packet_path": repo_relative(packet_path),
         "raw_path": repo_relative(raw_path),
@@ -80,9 +90,11 @@ def main() -> int:
                 "claude": (call_claude, extract_claude_output),
                 "gemini": (call_gemini, extract_gemini_output_text),
             }
+            if args.gemini_cli:
+                providers["gemini"] = (call_gemini_cli, extract_gemini_cli_output)
             call, extract = providers[args.provider]
             full_response = call(args.date, packet)
-            # 已收到的 API 回覆先保全，解析失敗時可以核對原件。
+            # 先保存收到的回執，解析失敗仍可核對。
             write_json(full_response_path, full_response)
             output_text = extract(full_response)
 
@@ -138,7 +150,9 @@ def claude_cli_env() -> dict[str, str]:
             "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
 
 
-def provider_available(provider: str) -> bool:
+def provider_available(provider: str, *, transport: str = "api") -> bool:
+    if transport == "agy_cli":
+        return gemini_cli_model_available()
     if provider != "claude":
         return bool(api_credential(provider))
     executable = claude_cli_path()
@@ -191,6 +205,81 @@ def extract_claude_output(response: dict[str, Any]) -> str:
     structured = response.get("structured_output")
     if not isinstance(structured, dict):
         raise RuntimeError("claude_code_structured_output_missing")
+    return json.dumps(structured, ensure_ascii=False)
+
+
+def agy_subprocess(args: list[str], *, timeout: int, input_text: str = "") -> subprocess.CompletedProcess[str]:
+    executable = shutil.which("agy")
+    if not executable:
+        raise RuntimeError("gemini_cli_not_installed")
+    tmpdir = Path(os.environ.get("TMPDIR", "")).resolve()
+    if not tmpdir.is_dir() or not tmpdir.is_relative_to("/Volumes"):
+        raise RuntimeError("gemini_cli_external_workdir_required")
+    # 使用原本的 Google 登入與受管 TMPDIR，移除可能改用 API 或 Vertex 的憑證。
+    api_vars = {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"}
+    env = {key: value for key, value in os.environ.items() if key not in api_vars}
+    with tempfile.TemporaryDirectory(prefix="top10-agy-", dir=tmpdir) as workdir:
+        return subprocess.run(
+            [executable, "--log-file", str(Path(workdir) / "agy.log"), *args],
+            input=input_text, cwd=workdir, env=env, capture_output=True, text=True,
+            timeout=timeout, check=False,
+        )
+
+
+def gemini_cli_model_available() -> bool:
+    try:
+        result = agy_subprocess(["models"], timeout=20)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and any(
+        line.split("\t", 1)[0].strip() == GEMINI_CLI_REVIEW_MODEL for line in result.stdout.splitlines()
+    )
+
+
+def call_gemini_cli(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
+    # 讓 CLI 只完成這次結構化回覆，禁止工具與加購 credits。
+    settings = {
+        "agentMode": "", "toolPermission": "strict", "useG1Credits": False,
+        "statusLine": False, "title": False,
+        "permissions": {"allow": [], "deny": [
+            "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+            "download_url(*)", "command(*)", "mcp(*)",
+        ]},
+    }
+    prompt = (reviewer_instructions("gemini", review_date) + " 請直接輸出結果，不要使用任何工具。\n\n"
+              + review_input(packet))
+    request = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
+    try:
+        result = agy_subprocess(
+            ["--model", GEMINI_CLI_REVIEW_MODEL, "--settings", json.dumps(settings),
+             "--disable-slash-commands", "--mode", "plan", "--input-format", "stream-json",
+             "--output-format", "stream-json", "--json-schema", json.dumps(external_review_json_schema(packet)),
+             "--print-timeout", "105s"],
+            input_text=request + "\n", timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("gemini_cli_response_timeout") from None
+    try:
+        events = [object_value(json.loads(line)) for line in result.stdout.splitlines() if line.strip()]
+    except ValueError:
+        raise RuntimeError(f"gemini_cli_invalid_stream exit={result.returncode}") from None
+    init, final = ([object_value(event.get(kind)) for event in events if event.get("event") == kind]
+                   for kind in ("init", "result"))
+    if len(init) != 1 or len(final) != 1:
+        raise RuntimeError(f"gemini_cli_incomplete_stream exit={result.returncode}")
+    # 只保存模型與最終回覆，不把 CLI 附帶的讀取或推理事件寫入研究產物。
+    receipt = {key: final[0].get(key) for key in ("status", "conversation_id", "usage", "structured_output")}
+    return {**receipt, "model": init[0].get("model"), "cli_exit_code": result.returncode}
+
+
+def extract_gemini_cli_output(response: dict[str, Any]) -> str:
+    if response.get("cli_exit_code") != 0 or response.get("status") != "SUCCESS":
+        raise RuntimeError("gemini_cli_failed")
+    if response.get("model") != GEMINI_CLI_REVIEW_MODEL:
+        raise RuntimeError("gemini_cli_model_identity_mismatch")
+    structured = response.get("structured_output")
+    if not isinstance(structured, dict):
+        raise RuntimeError("gemini_cli_structured_output_missing")
     return json.dumps(structured, ensure_ascii=False)
 
 

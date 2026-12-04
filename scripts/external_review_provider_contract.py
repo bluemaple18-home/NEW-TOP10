@@ -12,6 +12,17 @@ CLAUDE_REVIEW_PROVIDERS = ("claude", "gemini")
 SUPPORTED_REVIEW_PROVIDERS = (*LEGACY_REVIEW_PROVIDERS, "claude")
 REVIEW_PROVIDER_MODES = ("browser", "api", "claude")
 CLAUDE_REVIEW_MODEL = "claude-opus-4-8"
+GEMINI_CLI_REVIEW_MODEL = "gemini-4-neon-high"
+
+
+def provider_transport(provider: str, mode: str) -> str:
+    if mode == "browser":
+        return "browser"
+    if provider == "claude":
+        return "claude_cli"
+    if mode == "claude" and provider == "gemini":
+        return "agy_cli"
+    return "api"
 
 
 def review_providers(mode: str) -> tuple[str, str]:

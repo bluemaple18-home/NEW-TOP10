@@ -6,7 +6,7 @@ import plistlib
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import sys
 from pathlib import Path
 
@@ -162,7 +162,10 @@ class ExternalReviewProviderPreflightTest(unittest.TestCase):
                 result = preflight.main(["--provider-mode", "claude", "--output", str(output)])
                 self.assertEqual(0, result)
                 browser.assert_not_called()
-                self.assertEqual([("claude",), ("gemini",)], [call.args for call in available.call_args_list])
+                self.assertEqual(
+                    [call("claude", transport="claude_cli"), call("gemini", transport="agy_cli")],
+                    available.call_args_list,
+                )
             receipt = json.loads(output.read_text())
             self.assertEqual(["claude", "gemini"], [row["provider"] for row in receipt["checks"]])
             self.assertFalse(receipt["review_packet_sent"])

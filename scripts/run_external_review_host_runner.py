@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from external_review_provider_contract import (
-    REVIEW_PROVIDER_MODES, SUPPORTED_REVIEW_PROVIDERS, provider_artifact_errors, review_providers,
+    GEMINI_CLI_REVIEW_MODEL, REVIEW_PROVIDER_MODES, SUPPORTED_REVIEW_PROVIDERS,
+    provider_artifact_errors, provider_transport, review_providers,
 )
 from top10_agent_status import build_event, write_agent_event
 from openclaw_gateway_sender import stable_idempotency_key
@@ -107,12 +108,15 @@ def main() -> int:
         from external_review_api_provider import provider_available
 
         try:
-            missing = [provider for provider in providers if not provider_available(provider)]
+            missing = [
+                provider for provider in providers
+                if not provider_available(provider, transport=provider_transport(provider, args.provider_mode))
+            ]
         except OSError:
             print("EXTERNAL_REVIEW_API_CREDENTIALS_UNREADABLE", file=sys.stderr)
             return 1
         if missing:
-            print(f"EXTERNAL_REVIEW_API_CREDENTIALS_MISSING providers={','.join(missing)}", file=sys.stderr)
+            print("EXTERNAL_REVIEW_PROVIDERS_UNAVAILABLE " + ",".join(missing), file=sys.stderr)
             return 1
     artifacts_dir = resolve_project_path(args.artifacts_dir)
     automation_status = read_json_if_exists(artifacts_dir / "automation_status.json")
@@ -561,6 +565,9 @@ def run_provider(
     raw_path = review_dir / f"{provider}_raw_{run_date}.txt"
     response_path = review_dir / f"{provider}_response_{run_date}.json"
     state["provider_mode"] = provider_mode
+    transport = provider_transport(provider, provider_mode)
+    if transport == "agy_cli":
+        state["target"] = f"Google Antigravity CLI / {GEMINI_CLI_REVIEW_MODEL}"
     native_same_session = False
 
     try:
@@ -582,12 +589,14 @@ def run_provider(
                     "--artifacts-dir",
                     str(artifacts_dir / "external_review"),
                 ]
+                if transport == "agy_cli":
+                    command.append("--gemini-cli")
                 if dry_run_provider_api:
                     command.append("--dry-run")
                 state["preflight"] = {
                     "status": "OK",
                     "reason": None,
-                    "mode": "claude_cli" if provider == "claude" else "api",
+                    "mode": transport,
                     "dry_run": dry_run_provider_api,
                 }
             else:

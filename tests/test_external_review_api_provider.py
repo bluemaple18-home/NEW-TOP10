@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -54,6 +55,25 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
         self.assertEqual(6144, config["maxOutputTokens"])
         self.assertEqual("application/json", config["responseMimeType"])
         self.assertIn("grounding_proof", config["responseJsonSchema"]["required"])
+
+    def test_gemini_cli_requires_its_pinned_model_and_native_structured_output(self) -> None:
+        payload = {"provider": "gemini", "review_date": "2026-12-03"}
+        events = [
+            {"event": "init", "init": {"model": "gemini-4-neon-high"}},
+            {"event": "result", "result": {"status": "SUCCESS", "structured_output": payload}},
+        ]
+        result = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+        with patch.object(api, "agy_subprocess", return_value=result) as run:
+            receipt = api.call_gemini_cli("2026-12-03", sample_packet())
+        args, = run.call_args.args
+        self.assertEqual("gemini-4-neon-high", args[args.index("--model") + 1])
+        self.assertFalse(json.loads(args[args.index("--settings") + 1])["useG1Credits"])
+        self.assertEqual("user", json.loads(run.call_args.kwargs["input_text"])["event"])
+        self.assertEqual(payload, json.loads(api.extract_gemini_cli_output(receipt)))
+        with self.assertRaisesRegex(RuntimeError, "model_identity_mismatch"):
+            api.extract_gemini_cli_output({**receipt, "model": "gemini-4-carbon-high"})
+        with self.assertRaisesRegex(RuntimeError, "structured_output_missing"):
+            api.extract_gemini_cli_output({**receipt, "structured_output": None})
 
     def test_claude_requires_native_opus_4_8_receipt(self) -> None:
         payload = {"provider": "claude", "review_date": "2026-12-03"}
@@ -169,30 +189,34 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
         self.assertTrue(normalized["safety"]["needs_human_review"])
 
 
-    def test_host_runner_api_dry_run_provider_writes_response(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            artifacts = Path(tmp) / "artifacts"
-            packet_path = artifacts / "external_review" / "2026-11-23" / "review_packet_2026-11-23.json"
-            packet_path.parent.mkdir(parents=True, exist_ok=True)
-            packet_path.write_text(json.dumps(sample_packet(), ensure_ascii=False), encoding="utf-8")
+    def test_host_runner_dry_run_uses_expected_provider_transport(self) -> None:
+        cases = (("chatgpt", "api", "api"), ("gemini", "claude", "agy_cli"))
+        for provider, mode, transport in cases:
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
+                artifacts = Path(tmp) / "artifacts"
+                packet_path = artifacts / "external_review" / "2026-11-23" / "review_packet_2026-11-23.json"
+                packet_path.parent.mkdir(parents=True, exist_ok=True)
+                packet_path.write_text(json.dumps(sample_packet(), ensure_ascii=False), encoding="utf-8")
 
-            state = run_provider(
-                provider="chatgpt",
-                run_date="2026-11-23",
-                packet_path=packet_path,
-                artifacts_dir=artifacts,
-                skip_submit=False,
-                provider_mode="api",
-                dry_run_provider_api=True,
-                command_template="unused",
-            )
+                state = run_provider(
+                    provider=provider,
+                    run_date="2026-11-23",
+                    packet_path=packet_path,
+                    artifacts_dir=artifacts,
+                    skip_submit=False,
+                    provider_mode=mode,
+                    dry_run_provider_api=True,
+                    command_template="unused",
+                )
 
-            self.assertEqual(state["status"], "OK")
-            self.assertEqual(state["provider_mode"], "api")
-            response_path = artifacts / "external_review" / "2026-11-23" / "chatgpt_response_2026-11-23.json"
-            self.assertTrue(response_path.exists())
-            response = json.loads(response_path.read_text(encoding="utf-8"))
-            self.assertEqual(validate(response), [])
+                self.assertEqual(state["status"], "OK")
+                self.assertEqual(state["provider_mode"], mode)
+                self.assertEqual(state["preflight"]["mode"], transport)
+                self.assertEqual("--gemini-cli" in state["command"], transport == "agy_cli")
+                response_path = artifacts / "external_review" / "2026-11-23" / f"{provider}_response_2026-11-23.json"
+                self.assertTrue(response_path.exists())
+                response = json.loads(response_path.read_text(encoding="utf-8"))
+                self.assertEqual(validate(response), [])
 
 
 def sample_packet() -> dict:

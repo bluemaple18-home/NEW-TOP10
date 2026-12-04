@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from external_review_provider_contract import REVIEW_PROVIDER_MODES, SUPPORTED_REVIEW_PROVIDERS, review_providers
+from external_review_provider_contract import (
+    REVIEW_PROVIDER_MODES, SUPPORTED_REVIEW_PROVIDERS, provider_transport, review_providers,
+)
 from run_external_review_host_runner import run_provider_preflight  # noqa: E402
 
 
@@ -49,13 +51,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.provider_mode != "browser":
             from external_review_api_provider import provider_available
 
+            transport = provider_transport(provider, args.provider_mode)
+            blocker = {
+                "claude_cli": "claude_code_subscription_unavailable",
+                "agy_cli": "gemini_cli_model_unavailable",
+                "api": "api_credential_missing",
+            }[transport]
             try:
-                reason = None if provider_available(provider) else (
-                    "claude_code_subscription_unavailable" if provider == "claude" else "api_credential_missing"
-                )
+                reason = None if provider_available(provider, transport=transport) else blocker
             except OSError:
                 reason = "api_credentials_unreadable"
-            result = {"status": "FAILED" if reason else "OK", "reason": reason, "phase": "credential_presence"}
+            phase = "model_availability" if transport == "agy_cli" else "credential_presence"
+            result = {"status": "FAILED" if reason else "OK", "reason": reason, "phase": phase}
         else:
             result = run_provider_preflight(provider=provider, command_template=template)
         checks.append(normalize_provider_check(provider, result))
@@ -103,7 +110,7 @@ def normalize_provider_check(provider: str, result: dict[str, Any]) -> dict[str,
             "kind": classify_blocker(blocker_code, str(result.get("stderr_tail") or "")),
             "manual_action_required": blocker_code in {
                 "session_expired", "composer_missing", "api_credential_missing", "api_credentials_unreadable",
-                "claude_code_subscription_unavailable",
+                "claude_code_subscription_unavailable", "gemini_cli_model_unavailable",
             },
         },
         "evidence": {

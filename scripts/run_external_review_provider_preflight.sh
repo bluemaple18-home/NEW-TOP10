@@ -1,5 +1,5 @@
 #!/bin/bash
-# 外部 review 檢查 Claude Code 登入與 Gemini API 憑證，不送封包。
+# 外部 review 檢查 Claude Code 登入與 Antigravity CLI 上的 Gemini 模型，不送封包。
 
 set -euo pipefail
 

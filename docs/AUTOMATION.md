@@ -5,7 +5,7 @@
 本系統提供完整的自動化功能，讓選股系統能夠無人值守運作：
 
 - 📊 **每日自動執行** (17:30): ETL 資料更新 + Agent B 選股 + Clawd-ready payload
-- 🧪 **平日外部 Review**（20:30）在 Daily 成功後把安全封包交給 Claude Code 和 Gemini API，回收原文並驗證。
+- 🧪 **平日外部 Review**（20:30）在 Daily 成功後把安全封包交給 Claude Code 和 Antigravity CLI，回收原文並驗證。
 - 🔧 **每日漂移監控** (02:00): PSI 檢查；模型重訓改為手動或週期任務
 - 🔎 **每月 reference 維護** (每月 1 日 03:30): 概念股 / 產業 / 供應鏈來源 probe + import
 - 📈 **PSI 漂移監控**: 自動偵測特徵分佈變化
@@ -108,12 +108,12 @@ TOP10_EXTERNAL_REVIEW_SKIP_PROVIDER_SUBMIT=1 bash scripts/run_external_review_ho
 repo 內 `scripts/com.new-top10.daily.plist` 指向 `scripts/run_daily_publish.sh`。若只要產生日報與 Clawd-ready payload、不 live send，請手動跑 `scripts/run_daily.sh`。
 
 ### `scripts/run_external_review_host_runner.sh`
-**功能**：Daily 成功後執行外部 Review。排程固定使用 Claude Code Opus 4.8 和 Gemini Flash-Lite API，由 Top10 負責封包安全、回覆驗證和摘要。
+**功能**：Daily 成功後執行外部 Review。排程固定使用 Claude Code Opus 4.8 和 Antigravity CLI 的 Gemini 4 Neon High，由 Top10 負責封包安全、回覆驗證和摘要。
 **流程**:
 1. 等待同日 `artifacts/automation_status.json` 為 `OK`，並確認 ranking / daily report / market context 同日存在。
 2. 產生並驗證 `artifacts/external_review/YYYY-MM-DD/review_packet_YYYY-MM-DD.json`。
 3. 明確拒送 `review_packet_manifest_YYYY-MM-DD.json`；manifest 只留本機 lineage。
-4. 確認 Claude Code 登入與 Gemini API 憑證後，呼叫 `scripts/external_review_api_provider.py`。供應商失敗或回覆無法解析時寫入 host status / ops progress，排程沒有瀏覽器備援。
+4. 確認 Claude Code 登入與 Antigravity CLI 上的 Gemini 模型後，呼叫 `scripts/external_review_api_provider.py`。供應商失敗或回覆無法解析時寫入 host status / ops progress，排程沒有瀏覽器備援。
 5. 保存 raw response 後由 Top10 repo 執行 `normalize_external_review_response.py` 與 `verify_external_review_contract.py`。
 6. 建立並驗證 `external_review_summary_YYYY-MM-DD.json`；單一 provider 成功時保留 `PARTIAL` 與 `needs_human_review=true`。
 7. 寫出 `artifacts/host_runner/YYYY-MM-DD/host_runner_status_YYYY-MM-DD.json` 與 `host_runner_summary_YYYY-MM-DD.json`。
@@ -131,7 +131,7 @@ repo 內 `scripts/com.new-top10.external-review.plist` 安排在平日 20:30 執
 | --- | --- | --- | --- |
 | 包 packet | `external_review_harness` | `com.new-top10.external-review` → `run_external_review_host_runner.py` | daily OK 後才產生 verified packet；manifest 永遠不外送。 |
 | 送 Claude | `ai_review_adapter` | 同一個 host runner → `external_review_api_provider.py` | 使用本機已登入 Claude Code，固定 Opus 4.8。 |
-| 送 Gemini | `ai_review_adapter` | 同一個 host runner → `external_review_api_provider.py` | 使用 Gemini 官方 API，固定 Flash-Lite。 |
+| 送 Gemini | `ai_review_adapter` | 同一個 host runner → `external_review_api_provider.py` | 使用官方 Antigravity CLI，固定 Gemini 4 Neon High。 |
 | 驗證與合併 | `disagreement_next_actions` | `build_external_review_summary.py` / `verify_external_review_summary.py` | 只產生分歧、人工複核與研究題目，不改 ranking。 |
 | 研究交接 | `fog_map` | `run_top10_fog_map_handoff.py` | 把外部檢核分歧變成迷霧訊號與研究 queue，並刷新同頁的候選策略隊列、研究團隊 Console、證據閘門與需要決策區。 |
 | 決策 brief | `ops_reporter` | `build_research_decision_brief.py` | 彙整外部 AI 分歧、研究 queue、模型候選中需要 PM 拍板的事項。 |
@@ -214,7 +214,7 @@ TOP10_PM_RESEARCH_ENABLED=1 TOP10_PM_RESEARCH_SEND_CARDS=0 TOP10_PM_RESEARCH_DRY
 外部 review 手動驗證：
 
 ```bash
-# 實際送件需確認 Claude Code 已登入、Gemini API 憑證有效及送件授權
+# 實際送件需確認 Claude Code 已登入、Antigravity CLI 已登入且能看到 Gemini 4 Neon High及送件授權
 bash scripts/run_external_review_host_runner.sh
 
 # 不外送，驗證 adapter → raw → normalize → summary → harness event
