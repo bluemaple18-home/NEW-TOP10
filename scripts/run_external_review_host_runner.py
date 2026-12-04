@@ -565,9 +565,6 @@ def run_provider(
     raw_path = review_dir / f"{provider}_raw_{run_date}.txt"
     response_path = review_dir / f"{provider}_response_{run_date}.json"
     state["provider_mode"] = provider_mode
-    transport = provider_transport(provider, provider_mode)
-    if transport == "agy_cli":
-        state["target"] = f"Google Antigravity CLI / {GEMINI_CLI_REVIEW_MODEL}"
     native_same_session = False
 
     try:
@@ -577,6 +574,9 @@ def run_provider(
                   for path in (raw_path, collect_status_path)}
         if not skip_submit:
             if provider_mode in {"api", "claude"}:
+                transport = provider_transport(provider, provider_mode)
+                if transport == "agy_cli":
+                    state["target"] = f"Google Antigravity CLI / {GEMINI_CLI_REVIEW_MODEL}"
                 command = [
                     python_bin(),
                     "scripts/external_review_api_provider.py",
