@@ -1,0 +1,149 @@
+{
+  "status": "CAPACITY_VALIDATED",
+  "validated_source_commit": "343c4a94d6c32d9c26d8a3bf6880416a54eee66f",
+  "runtime_code_paths": [
+    "app",
+    "scripts",
+    "config",
+    "uv.lock",
+    "pyproject.toml"
+  ],
+  "qualification_delta": "僅資格旗標／依據及兩行測試fixture；執行程式碼與已驗版本相同",
+  "cycles": {
+    "daily": [
+      {
+        "guard": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-daily-full-1-343c4a9/evidence/child-live-daily_latest.json",
+          "sha256": "a5d6b549dbe4a35a68bac3a01633594acfb346eba14db46bf4dc2966852444ab"
+        },
+        "pipeline": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-daily-full-1-343c4a9/evidence/daily_validation_dec03-cycle-1.json",
+          "sha256": "c4a27f0cf43f3e5868fc740f2bcf7504740469024e04667e3aa36cff80a18f06"
+        },
+        "summary": {
+          "elapsed_seconds": 82.59631109237671,
+          "first_memory_pressure_level": 2,
+          "host_free_bytes_delta": -409600000,
+          "last_memory_pressure_level": 1,
+          "observed_growth_bytes_per_hour": 16037658598.560097,
+          "peak_live_memory_pressure_level": 2,
+          "peak_rss_bytes": 3108798464,
+          "phys_footprint_unavailable_live_samples": 9,
+          "project_bytes_delta": 367958733,
+          "project_file_count_delta": 23,
+          "registered_unmetered_changed_paths": [],
+          "swap_attributable_hint": null,
+          "swap_attributable_hint_semantics": "完整 process tree 的 phys_footprint 峰值（bytes），僅診斷，不等於可歸因 swap",
+          "swap_end_delta_bytes": 2896963829,
+          "swap_peak_growth_bytes": 2913741045,
+          "unknown_changed_paths": []
+        }
+      },
+      {
+        "guard": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-daily-full-2-343c4a9/evidence/child-live-daily_latest.json",
+          "sha256": "4b6ad3879827b1c0c7f4b9ce45f34a1eb9291389ce14b4b071bc49a3d82e29f3"
+        },
+        "pipeline": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-daily-full-2-343c4a9/evidence/daily_validation_dec03-cycle-2.json",
+          "sha256": "1833db60cd14b325f70acd29d7585b00c0f2f00b7f9a01ab5c7056bc51af5a29"
+        },
+        "summary": {
+          "elapsed_seconds": 81.56452894210815,
+          "first_memory_pressure_level": 1,
+          "host_free_bytes_delta": -409600000,
+          "last_memory_pressure_level": 1,
+          "observed_growth_bytes_per_hour": 16240533182.508717,
+          "peak_live_memory_pressure_level": 2,
+          "peak_rss_bytes": 3413245952,
+          "phys_footprint_unavailable_live_samples": 9,
+          "project_bytes_delta": 367958733,
+          "project_file_count_delta": 23,
+          "registered_unmetered_changed_paths": [],
+          "swap_attributable_hint": null,
+          "swap_attributable_hint_semantics": "完整 process tree 的 phys_footprint 峰值（bytes），僅診斷，不等於可歸因 swap",
+          "swap_end_delta_bytes": 425260483,
+          "swap_peak_growth_bytes": 467203523,
+          "unknown_changed_paths": []
+        }
+      }
+    ],
+    "external-review": [
+      {
+        "guard": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-review-cycle-343c4a9-preserved-1-20261207/validation_evidence/logs/storage_safety/external-review_latest.json",
+          "sha256": "c1f5217edf0c598a4714e2e0b07891c67f0419f65636f4e4f2fabd108ce35590"
+        },
+        "cycle": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-review-cycle-343c4a9-preserved-1-20261207/validation_evidence/result.json",
+          "sha256": "6d4dd04bb7dff6750cb5fd4794108a2d6a4da821035c924ceb6fc00bedf2e534"
+        },
+        "summary": {
+          "elapsed_seconds": 95.90215110778809,
+          "first_memory_pressure_level": 1,
+          "host_free_bytes_delta": 0,
+          "last_memory_pressure_level": 1,
+          "observed_growth_bytes_per_hour": 5579274.227109053,
+          "peak_live_memory_pressure_level": 1,
+          "peak_rss_bytes": 894779392,
+          "phys_footprint_unavailable_live_samples": 9,
+          "project_bytes_delta": 148629,
+          "project_file_count_delta": 29,
+          "registered_unmetered_changed_paths": [],
+          "swap_attributable_hint": null,
+          "swap_attributable_hint_semantics": "完整 process tree 的 phys_footprint 峰值（bytes），僅診斷，不等於可歸因 swap",
+          "swap_end_delta_bytes": 0,
+          "swap_peak_growth_bytes": 0,
+          "unknown_changed_paths": []
+        }
+      },
+      {
+        "guard": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-review-cycle-343c4a9-preserved-2-20261207/validation_evidence/logs/storage_safety/external-review_latest.json",
+          "sha256": "de247badeae2f88a9a0477a23c753839b863651f35a99540bac7fb1263be3453"
+        },
+        "cycle": {
+          "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-review-cycle-343c4a9-preserved-2-20261207/validation_evidence/result.json",
+          "sha256": "0d1553548c00366c83da4b813ae11248f51425a5ac18e7db5faede309fb17765"
+        },
+        "summary": {
+          "elapsed_seconds": 101.78641891479492,
+          "first_memory_pressure_level": 1,
+          "host_free_bytes_delta": -409600000,
+          "last_memory_pressure_level": 1,
+          "observed_growth_bytes_per_hour": 5225648.0350807095,
+          "peak_live_memory_pressure_level": 1,
+          "peak_rss_bytes": 898154496,
+          "phys_footprint_unavailable_live_samples": 10,
+          "project_bytes_delta": 147750,
+          "project_file_count_delta": 29,
+          "registered_unmetered_changed_paths": [],
+          "swap_attributable_hint": null,
+          "swap_attributable_hint_semantics": "完整 process tree 的 phys_footprint 峰值（bytes），僅診斷，不等於可歸因 swap",
+          "swap_end_delta_bytes": -100663296,
+          "swap_peak_growth_bytes": 0,
+          "unknown_changed_paths": []
+        }
+      }
+    ]
+  },
+  "reclaim": {
+    "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-reclaim-dec07/evidence/reclaim.json",
+    "sha256": "b41214309a734ff67347ba8d51e949c48c05b3d1ca86f204dae4d822e456129e"
+  },
+  "projection": {
+    "daily_14d_bytes": 5116693474,
+    "review_30d_bytes": 26339551,
+    "daily_validation_only_snapshot_bytes_excluded_per_cycle": 137771391,
+    "basis": "以正式既有基線加每日期最壞新增量；只扣除正式流程不產生的明示驗證快照副本"
+  },
+  "limits": {
+    "swap": "主機全域觀測，無法歸因Daily；首輪峰值2913741045 bytes，既有pressure sensor可用且guard未觸發，未改診斷門檻",
+    "phys_footprint": "既有可選診斷無值；必要RSS、swap、pressure和卷量測均有值",
+    "business_delivery": "本檔只證容量，尚未正式啟用或送達今日Discord／Review"
+  },
+  "stop_evidence": {
+    "resource_stop": "343c4a9-live-1因共用cache inode flock busy安全停止；root與marker已清，僅三個前置檔匯出，回件UNKNOWN不計PASS",
+    "preservation_fix": "後續沿原lifecycle額外preserve artifacts/host_runner/cycle，兩個成功週期均保留完整樹"
+  }
+}

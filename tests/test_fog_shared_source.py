@@ -802,6 +802,7 @@ def test_daily_shared_exact_keeps_full_policy_and_meters_adapter_paths(daily_sha
     from scripts.storage_validation import boundary
     source, sandbox, _, _ = daily_shared
     original = cli.load_policy(cli.DEFAULT_POLICY, "daily")[1]
+    monkeypatch.setattr(boundary, "owned_validation_paths", lambda *paths: daily_shared[1])
     monkeypatch.setattr(boundary, "owned_write_contract", lambda _: {"allow_network": False})
     calls = []
     monkeypatch.setattr(cli, "run_guarded_job", lambda *args, **kwargs: calls.append((args, kwargs)) or 78)
@@ -827,6 +828,7 @@ def test_daily_shared_exact_keeps_full_policy_and_meters_adapter_paths(daily_sha
 @pytest.mark.parametrize("contract", [None, {}, {"allow_network": True}, {"allow_network": 0}])
 def test_daily_shared_refuses_wide_missing_or_network_before_guard(daily_shared, monkeypatch, contract):
     from scripts.storage_validation import boundary
+    monkeypatch.setattr(boundary, "owned_validation_paths", lambda *paths: daily_shared[1])
     monkeypatch.setattr(boundary, "owned_write_contract", lambda _: contract)
     calls = []
     monkeypatch.setattr(cli, "run_guarded_job", lambda *a, **k: calls.append(a))
