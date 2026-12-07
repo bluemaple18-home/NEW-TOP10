@@ -24,6 +24,34 @@ from scripts.run_external_review_host_runner import run_provider
 
 
 class ExternalReviewApiProviderTest(unittest.TestCase):
+    def test_gemini_cli_account_pin_accepts_native_log_versions_and_rejects_unknown(self) -> None:
+        expected = hashlib.sha256(b"approved@example.invalid").hexdigest()
+        cases = (
+            ("applyAuthResult: email=approved@example.invalid authMethod=consumer", True),
+            ("applyAuthResult: email=Approved@example.invalid, authMethod=consumer", True),
+            ("applyAuthResult: email=other@example.invalid, authMethod=consumer", False),
+            ("applyAuthResult: email=approved@example.invalid, authMethod=service", False),
+            ("applyAuthResult: email=approved@example.invalid,, authMethod=consumer", False),
+            ("", False),
+            ("applyAuthResult: email=approved@example.invalid, authMethod=consumer\n"
+             "applyAuthResult: email=other@example.invalid, authMethod=consumer", False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"TMPDIR": tmp, "TOP10_GEMINI_ACCOUNT_SHA256": expected}):
+                for diagnostic, accepted in cases:
+                    with self.subTest(diagnostic=diagnostic):
+                        def native(command, **kwargs):
+                            Path(command[command.index("--log-file") + 1]).write_text(diagnostic)
+                            return subprocess.CompletedProcess(command, 0, "models", "")
+                        with patch.object(api.shutil, "which", return_value="/fixture/agy"), \
+                             patch.object(api.Path, "is_relative_to", return_value=True), \
+                             patch.object(api.subprocess, "run", side_effect=native):
+                            if accepted:
+                                self.assertEqual(0, api.agy_subprocess(["models"], timeout=1).returncode)
+                            else:
+                                with self.assertRaisesRegex(RuntimeError, "account_identity_mismatch"):
+                                    api.agy_subprocess(["models"], timeout=1)
+
     def test_keys_reuse_existing_local_review_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "legacy_review.env"

@@ -246,7 +246,8 @@ def agy_subprocess(args: list[str], *, timeout: int, input_text: str = "") -> su
         if expected:
             diagnostic = logfile.read_text(errors="replace") if logfile.is_file() else ""
             accounts = {hashlib.sha256(email.lower().encode()).hexdigest()
-                        for email in re.findall(r"applyAuthResult: email=(\S+) authMethod=consumer", diagnostic)}
+                        for email in re.findall(
+                            r"applyAuthResult: email=([^\s,]+),?\s+authMethod=consumer", diagnostic)}
             if accounts != {expected}:
                 raise RuntimeError("gemini_cli_account_identity_mismatch")
         return result
