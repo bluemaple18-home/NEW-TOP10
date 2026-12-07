@@ -68,6 +68,10 @@
     <dict>
         <key>TOP10_EXTERNAL_REVIEW_PROVIDER_MODE</key>
         <string>claude</string>
+        <key>TOP10_SKIP_FOG_MAP_HANDOFF</key>
+        <string>1</string>
+        <key>TOP10_SKIP_RESEARCH_QUOTA</key>
+        <string>1</string>
         <key>TOP10_CLAUDE_ACCOUNT_SHA256</key>
         <string>4534485e2f3fc9ea8882e4911af48195bdd10be23ed537580dfd9dfa9fd19b4c</string>
         <key>TOP10_GEMINI_ACCOUNT_SHA256</key>

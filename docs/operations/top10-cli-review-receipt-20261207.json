@@ -8,7 +8,7 @@
     "uv.lock",
     "pyproject.toml"
   ],
-  "qualification_delta": "僅資格旗標／依據及兩行測試fixture；執行程式碼與已驗版本相同",
+  "qualification_delta": "資格旗標／依據、兩行測試fixture，以及排程env對齊已驗host的skip-fog/skip-quota參數；app與其餘執行程式不變",
   "cycles": {
     "daily": [
       {
@@ -145,5 +145,12 @@
   "stop_evidence": {
     "resource_stop": "343c4a9-live-1因共用cache inode flock busy安全停止；root與marker已清，僅三個前置檔匯出，回件UNKNOWN不計PASS",
     "preservation_fix": "後續沿原lifecycle額外preserve artifacts/host_runner/cycle，兩個成功週期均保留完整樹"
+  },
+  "scheduled_scope": {
+    "provider_mode": "claude",
+    "ops_report": false,
+    "fog_map_handoff": false,
+    "research_quota": false,
+    "basis": "與兩個成功週期的host-command參數相同，僅送審/核對/保存"
   }
 }
