@@ -24,6 +24,8 @@ ACCEPTED_SHA = "a" * 40
 FOG_ONLY = ("fog-research-worker",)
 RETRAIN_ONLY = ("retrain-monitor",)
 RETRAIN_LABEL = "com.new-top10.retrain"
+REVIEW_ONLY = ("external-review",)
+REVIEW_LABEL = "com.new-top10.external-review"
 LEGACY_DEFAULT_LABELS = {
     "com.new-top10.daily",
     "com.new-top10.external-review-preflight",
@@ -60,10 +62,10 @@ class FakeCommandRunner:
     def __init__(self, old_root: Path) -> None:
         self.states = {
             label: {
-                "loaded": guard_name != "retrain-monitor",
+                "loaded": guard_name not in activation.DORMANT_TARGET_JOBS,
                 "running": False,
                 "root": old_root.resolve(),
-                "disabled": guard_name == "retrain-monitor",
+                "disabled": guard_name in activation.DORMANT_TARGET_JOBS,
             }
             for guard_name, label, _ in activation.TARGET_JOBS
         }
@@ -238,6 +240,8 @@ def activation_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str,
     shutil.copy2(PROJECT_ROOT / "scripts" / "daily_market_reference.py", scripts_dir)
 
     for guard_name, label, template_name in activation.TARGET_JOBS:
+        if guard_name == "external-review":
+            continue
         shutil.copy2(PROJECT_ROOT / "scripts" / template_name, scripts_dir / template_name)
         installed_bytes = _render_template(template_name, old_root)
         if guard_name == "retrain-monitor":
@@ -334,7 +338,7 @@ def _assert_old_topology(env: dict[str, object]) -> None:
     assert isinstance(old_root, Path)
     assert isinstance(runner, FakeCommandRunner)
     for _, label, _ in activation.TARGET_JOBS:
-        expected_dormant = label == RETRAIN_LABEL
+        expected_dormant = label in {RETRAIN_LABEL, REVIEW_LABEL}
         assert runner.states[label] == {
             "loaded": not expected_dormant,
             "running": False,
@@ -4950,3 +4954,166 @@ def test_native_clean_checkpoint_then_original_cadence_recovery(cadence_recovery
     assert env["runner"].states == env["before"]
     assert not any(op in ("kickstart", "enable", "disable") for op, _ in env["runner"].calls)
     assert activation.sha256_file(path) == activation.DAILY_CADENCE_REPAIR_GUARD_SHA256
+
+
+@pytest.fixture
+def review_activation_env(activation_env: dict[str, object]) -> dict[str, object]:
+    """模擬既有 direct wrapper 與 disabled/unloaded；正式 policy 保持原件。"""
+    env = activation_env
+    runner = env["runner"]
+    old_root = env["old_root"]
+    runtime = env["runtime_root"]
+    agents = env["launch_agents"]
+    assert isinstance(runner, FakeCommandRunner)
+    assert isinstance(old_root, Path) and isinstance(runtime, Path) and isinstance(agents, Path)
+    runner.states[REVIEW_LABEL] = {
+        "loaded": False, "running": False, "root": old_root.resolve(), "disabled": True,
+    }
+    runner.print_disabled_style = "bool"
+    payload = plistlib.loads(_render_template("com.new-top10.external-review.plist", old_root))
+    payload["ProgramArguments"] = [
+        "/bin/bash", str(old_root / "scripts/run_external_review_host_runner.sh"),
+    ]
+    (agents / f"{REVIEW_LABEL}.plist").write_bytes(plistlib.dumps(payload))
+    for name in ("com.new-top10.external-review.plist", "run_with_storage_guard.sh",
+                 "run_external_review_host_runner.sh"):
+        shutil.copy2(PROJECT_ROOT / "scripts" / name, runtime / "scripts" / name)
+    policy = runtime / "docs/operations/top10-storage-policy.json"
+    policy.parent.mkdir(parents=True)
+    document = json.loads((PROJECT_ROOT / "docs/operations/top10-storage-policy.json").read_text())
+    # 只在假 runtime 模擬已核准來源；不能更改正式 launch_verified。
+    document["jobs"]["external-review"]["launch_verified"] = True
+    policy.write_text(json.dumps(document))
+    return env
+
+
+def _review_snapshot(env: dict[str, object]) -> tuple[dict[str, bytes], dict[str, dict]]:
+    agents, runner = env["launch_agents"], env["runner"]
+    assert isinstance(agents, Path) and isinstance(runner, FakeCommandRunner)
+    # unloaded service 無可觀察的 root；fake bootstrap 留下的歷史欄位不屬於 launchd prestate。
+    states = {label: {key: value for key, value in state.items()
+                      if key != "root" or state["loaded"]}
+              for label, state in runner.states.items()}
+    return ({path.name: path.read_bytes() for path in agents.glob("*.plist")}, states)
+
+
+def _assert_review_only_mutations(runner: FakeCommandRunner) -> list[tuple[str, str | None]]:
+    calls = [(op, label) for op, label in runner.calls
+             if op in {"bootout", "bootstrap", "enable", "disable", "kickstart"}]
+    assert all(label == REVIEW_LABEL and op != "kickstart" for op, label in calls)
+    return calls
+
+
+def test_dormant_review_single_job_success(review_activation_env: dict[str, object]) -> None:
+    env = review_activation_env
+    before_bytes, before_states = _review_snapshot(env)
+    tx = env["build"](target_jobs=REVIEW_ONLY, allow_dormant_target_activation=True)
+    assert tx.run() == "ACTIVATED_PARTIAL_ACCEPTANCE_PENDING"
+    after_bytes, after_states = _review_snapshot(env)
+    assert after_states.pop(REVIEW_LABEL) == {
+        "loaded": True, "running": False, "root": env["runtime_root"], "disabled": False,
+    }
+    before_states.pop(REVIEW_LABEL)
+    assert after_states == before_states
+    installed_bytes = after_bytes.pop(f"{REVIEW_LABEL}.plist")
+    assert installed_bytes == _render_template("com.new-top10.external-review.plist", env["runtime_root"])
+    new_payload = plistlib.loads(installed_bytes)
+    old_bytes = before_bytes.pop(f"{REVIEW_LABEL}.plist")
+    assert after_bytes == before_bytes
+    runtime = env["runtime_root"]
+    assert new_payload["ProgramArguments"] == [
+        "/bin/bash", str(runtime / "scripts/run_with_storage_guard.sh"), "external-review",
+        "/bin/bash", str(runtime / "scripts/run_external_review_host_runner.sh"),
+    ]
+    assert _assert_review_only_mutations(env["runner"]) == [
+        ("enable", REVIEW_LABEL), ("bootstrap", REVIEW_LABEL),
+    ]
+    receipt = json.loads(env["receipt"].read_text())
+    assert receipt["target_labels"] == [REVIEW_LABEL]
+    assert set(receipt["jobs"]) == {"external-review"}
+    assert receipt["jobs"]["external-review"]["pre_disabled"] is True
+    assert tx.jobs[0].snapshot_path.read_bytes() == old_bytes
+
+
+@pytest.mark.parametrize(("operation", "when"), [
+    ("enable", "before"), ("enable", "after"), ("enable", "interrupt_after"),
+    ("bootstrap", "before"), ("bootstrap", "after"), ("bootstrap", "interrupt_after"),
+])
+def test_dormant_review_failure_restores_exact_prestate(
+    review_activation_env: dict[str, object], operation: str, when: str,
+) -> None:
+    env = review_activation_env
+    before = _review_snapshot(env)
+    env["runner"].fail(operation, REVIEW_LABEL, when=when)
+    tx = env["build"](target_jobs=REVIEW_ONLY, allow_dormant_target_activation=True)
+    assert tx.run() == "ROLLED_BACK_NO_GO"
+    assert _review_snapshot(env) == before
+    calls = _assert_review_only_mutations(env["runner"])
+    if operation == "bootstrap":
+        assert calls[:2] == [("enable", REVIEW_LABEL), ("bootstrap", REVIEW_LABEL)]
+        assert calls[-1] == ("disable", REVIEW_LABEL)
+    assert tx.jobs[0].snapshot_path.read_bytes() == before[0][f"{REVIEW_LABEL}.plist"]
+    assert json.loads(env["receipt"].read_text())["status"] == "ROLLED_BACK_NO_GO"
+
+
+@pytest.mark.parametrize("jobs", [REVIEW_ONLY, ("external-review", "daily"),
+                                  ("external-review", "retrain-monitor")])
+def test_dormant_review_requires_explicit_single_job_flag(
+    review_activation_env: dict[str, object], jobs: tuple[str, ...],
+) -> None:
+    env = review_activation_env
+    before = _review_snapshot(env)
+    with pytest.raises(activation.ActivationError):
+        env["build"](target_jobs=jobs, allow_dormant_target_activation=jobs != REVIEW_ONLY)
+    assert env["runner"].calls == []
+    assert _review_snapshot(env) == before
+
+
+@pytest.mark.parametrize("fault", ["runtime", "policy", "old_argv", "new_argv", "wrapper",
+                                   "enabled", "loaded", "enabled_unloaded_flag"])
+def test_dormant_review_precheck_rejects_before_mutation(
+    review_activation_env: dict[str, object], monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    env = review_activation_env
+    runtime = env["runtime_root"]
+    if fault == "runtime":
+        def reject(*args: object) -> str:
+            raise activation.RuntimeCheckoutError("runtime HEAD 未 pin 到 accepted commit")
+        monkeypatch.setattr(activation, "validate_runtime_checkout", reject)
+    elif fault == "policy":
+        shutil.copy2(PROJECT_ROOT / "docs/operations/top10-storage-policy.json",
+                     runtime / "docs/operations/top10-storage-policy.json")
+    elif fault in {"old_argv", "new_argv"}:
+        path = (env["launch_agents"] / f"{REVIEW_LABEL}.plist" if fault == "old_argv"
+                else runtime / "scripts/com.new-top10.external-review.plist")
+        payload = plistlib.loads(path.read_bytes())
+        payload["ProgramArguments"].append("--unapproved")
+        path.write_bytes(plistlib.dumps(payload))
+    elif fault == "wrapper":
+        (runtime / "scripts/run_external_review_host_runner.sh").unlink()
+    elif fault == "enabled":
+        env["runner"].states[REVIEW_LABEL]["disabled"] = False
+    elif fault == "loaded":
+        env["runner"].states[REVIEW_LABEL]["loaded"] = True
+    before = _review_snapshot(env)
+    if fault == "enabled_unloaded_flag":
+        with pytest.raises(activation.ActivationError):
+            env["build"](target_jobs=REVIEW_ONLY, allow_dormant_target_activation=True,
+                         allow_enabled_unloaded_target_activation=True)
+    else:
+        tx = env["build"](target_jobs=REVIEW_ONLY, allow_dormant_target_activation=True)
+        assert tx.run() == "PRECHECK_FAILED"
+    assert _review_snapshot(env) == before
+    assert _assert_review_only_mutations(env["runner"]) == []
+
+
+def test_parse_args_accepts_dormant_review(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(activation.sys, "argv", [
+        "activate_automation_runtime.py", "--runtime-root", "/tmp/runtime",
+        "--accepted-commit", ACCEPTED_SHA, "--expected-old-root", "/tmp/old",
+        "--receipt", "/tmp/receipt", "--job", "external-review",
+        "--allow-dormant-target-activation", "--activate",
+    ])
+    args = activation.parse_args()
+    assert args.target_jobs == ["external-review"]
+    assert args.allow_dormant_target_activation is True

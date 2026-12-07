@@ -57,7 +57,7 @@ LEGACY_DEFAULT_TARGET_JOBS = (
     "external-review-preflight",
     "fog-research-worker",
 )
-DORMANT_TARGET_JOBS = {"retrain-monitor"}
+DORMANT_TARGET_JOBS = {"retrain-monitor", "external-review"}
 TARGET_JOBS = (
     ("daily", "com.new-top10.daily", "com.new-top10.daily.plist"),
     (
@@ -71,6 +71,7 @@ TARGET_JOBS = (
         "com.new-top10.fog-research-worker.plist",
     ),
     ("retrain-monitor", "com.new-top10.retrain", "com.new-top10.retrain.plist"),
+    ("external-review", "com.new-top10.external-review", "com.new-top10.external-review.plist"),
 )
 
 
@@ -202,15 +203,17 @@ class ActivationTransaction:
             raise ActivationError(
                 "dormant target activation 需要 --allow-dormant-target-activation"
             )
-        if allow_dormant_target_activation and requested_set != DORMANT_TARGET_JOBS:
-            raise ActivationError("dormant target activation 只允許單選 retrain-monitor")
+        if allow_dormant_target_activation and (
+            len(requested_set) != 1 or not requested_set <= DORMANT_TARGET_JOBS
+        ):
+            raise ActivationError("dormant target activation 只允許單選 retrain-monitor 或 external-review")
         if allow_enabled_unloaded_target_activation and target_jobs is None:
             raise ActivationError(
                 "enabled/unloaded target activation 必須明確指定 --job"
             )
         if allow_enabled_unloaded_target_activation and dormant_requested:
             raise ActivationError(
-                "enabled/unloaded target activation 不接受 dormant retrain-monitor"
+                "enabled/unloaded target activation 不接受 dormant target"
             )
         self.target_jobs = tuple(
             job for job in TARGET_JOBS if job[0] in requested_set
@@ -755,7 +758,7 @@ class ActivationTransaction:
         label: str,
         old_root: Path,
     ) -> str:
-        """只接納已確認的 legacy direct retrain-monitor 拓撲。"""
+        """只接納已確認的 retrain-monitor 與 Review 舊入口。"""
 
         payload = plistlib.loads(data)
         arguments = payload.get("ProgramArguments")
@@ -780,6 +783,22 @@ class ActivationTransaction:
             if arguments in (legacy_retrain_arguments, guarded_retrain_arguments):
                 return "retrain"
             raise ActivationError("retrain plist prestate argv 未核准")
+        if label == "com.new-top10.external-review":
+            legacy_review_arguments = [
+                "/bin/bash",
+                str(old_root / "scripts" / "run_external_review_host_runner.sh"),
+            ]
+            guarded_review_arguments = [
+                "/bin/bash",
+                str(old_root / "scripts" / "run_with_storage_guard.sh"),
+                "external-review",
+                *legacy_review_arguments,
+            ]
+            if payload.get("Label") == label and arguments in (
+                legacy_review_arguments, guarded_review_arguments,
+            ):
+                return "external-review"
+            raise ActivationError("external-review plist prestate argv 未核准")
         return cls._plist_storage_identity(data)
 
     def _render_and_validate_plist(
@@ -827,6 +846,28 @@ class ActivationTransaction:
                 raise ActivationError(
                     f"retrain-monitor ProgramArguments drift: {arguments!r}"
                 )
+        if label == "com.new-top10.external-review":
+            expected_arguments = [
+                "/bin/bash",
+                str(self.runtime_root / "scripts" / "run_with_storage_guard.sh"),
+                "external-review",
+                "/bin/bash",
+                str(self.runtime_root / "scripts" / "run_external_review_host_runner.sh"),
+            ]
+            if arguments != expected_arguments:
+                raise ActivationError(f"external-review ProgramArguments drift: {arguments!r}")
+            for name in ("run_with_storage_guard.sh", "run_external_review_host_runner.sh"):
+                if not (self.runtime_root / "scripts" / name).is_file():
+                    raise ActivationError(f"external-review runtime 缺受管 wrapper: {name}")
+            # 只讀 accepted runtime 的來源政策；不能以 activation 代替代表性驗收。
+            from app.storage_safety import load_policy
+
+            _, policy, _ = load_policy(
+                self.runtime_root / "docs" / "operations" / "top10-storage-policy.json",
+                "external-review",
+            )
+            if not policy.launch_verified:
+                raise ActivationError("external-review source policy 未完成 launch 驗證")
         return rendered_bytes
 
     def _snapshot_out_of_scope_plists(self) -> dict[str, str]:
@@ -2405,7 +2446,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--allow-dormant-target-activation",
         action="store_true",
-        help="明確允許單選 disabled/unloaded retrain-monitor 並由 transaction enable/bootstrap。",
+        help="明確允許單選 disabled/unloaded retrain-monitor 或 external-review 並由 transaction enable/bootstrap。",
     )
     parser.add_argument(
         "--allow-enabled-unloaded-target-activation",
