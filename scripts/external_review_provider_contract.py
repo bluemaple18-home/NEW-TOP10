@@ -17,6 +17,8 @@ GEMINI_CLI_REVIEW_MODEL = "gemini-4-neon-high"
 
 def gemini_cli_review_payload(envelope: dict[str, Any]) -> dict[str, Any] | None:
     """只讀取原生完整 JSON 回覆；不補欄位、不修正分數或改寫 receipt。"""
+    if envelope.get("finished_reason") == "print_timeout":
+        return None
     structured = envelope.get("structured_output")
     if isinstance(structured, dict):
         return structured

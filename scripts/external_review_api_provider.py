@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -35,6 +36,8 @@ MAX_REVIEW_OUTPUT_TOKENS = 8192
 GEMINI_REVIEW_MODEL = "gemini-3.5-flash-lite"
 GEMINI_MAX_OUTPUT_TOKENS = 6144
 PROVIDERS = SUPPORTED_REVIEW_PROVIDERS
+CLI_REVIEW_TIMEOUT_SECONDS = 600
+GEMINI_PRINT_TIMEOUT = "570s"
 
 
 def parse_args() -> argparse.Namespace:
@@ -189,6 +192,31 @@ def provider_available(provider: str, *, transport: str = "api") -> bool:
     )
 
 
+
+def cli_timeout_failure(error: subprocess.TimeoutExpired) -> dict[str, Any]:
+    """逾時沒有完整 native reply；只保存原 partial，不把 argv/schema 寫入錯誤。"""
+    envelope: dict[str, Any] = {
+        "cli_exit_code": None,
+        "failure": {"type": "TimeoutExpired", "timeout_seconds": error.timeout},
+    }
+    for name, value in (("partial_stdout", error.stdout), ("partial_stderr", error.stderr)):
+        # text=True 的 TimeoutExpired 仍可能帶 bytes；base64 保留非 UTF-8 原件。
+        envelope[name] = (
+            {"encoding": "base64", "data": base64.b64encode(value).decode("ascii")}
+            if isinstance(value, bytes) else
+            {"encoding": "text", "data": value} if value is not None else None
+        )
+    return envelope
+
+
+def reject_cli_timeout(response: dict[str, Any], provider: str) -> None:
+    failure = response.get("failure")
+    if isinstance(failure, dict) and failure.get("type") == "TimeoutExpired":
+        raise RuntimeError(
+            f"{provider}_cli_timeout: TimeoutExpired after {failure['timeout_seconds']} seconds"
+        )
+
+
 def call_claude(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
     executable = claude_cli_path()
     if not executable or not provider_available("claude"):
@@ -196,14 +224,17 @@ def call_claude(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
     workdir = Path(os.environ.get("TMPDIR", "")).resolve()
     if not workdir.is_dir() or not workdir.is_relative_to("/Volumes"):
         raise RuntimeError("claude_code_external_workdir_required")
-    result = subprocess.run(
-        [executable, "--print", "--model", CLAUDE_REVIEW_MODEL, "--safe-mode", "--restricted",
-         "--permission-mode", "plan", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-         "--no-chrome", "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
-         "--json-schema", json.dumps(external_review_json_schema(packet))],
-        input=reviewer_instructions("claude", review_date) + "\n\n" + review_input(packet),
-        cwd=workdir, env=claude_cli_env(), capture_output=True, text=True, check=False, timeout=120,
-    )
+    try:
+        result = subprocess.run(
+            [executable, "--print", "--model", CLAUDE_REVIEW_MODEL, "--safe-mode", "--restricted",
+             "--permission-mode", "plan", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+             "--no-chrome", "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
+             "--json-schema", json.dumps(external_review_json_schema(packet))],
+            input=reviewer_instructions("claude", review_date) + "\n\n" + review_input(packet),
+            cwd=workdir, env=claude_cli_env(), capture_output=True, text=True, check=False, timeout=CLI_REVIEW_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as error:
+        return cli_timeout_failure(error)
     try:
         response = json.loads(result.stdout)
     except ValueError as error:
@@ -215,6 +246,7 @@ def call_claude(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract_claude_output(response: dict[str, Any]) -> str:
+    reject_cli_timeout(response, "claude")
     if response.get("cli_exit_code") != 0 or response.get("is_error") is not False:
         raise RuntimeError("claude_code_failed")
     if set(object_value(response.get("modelUsage"))) != {CLAUDE_REVIEW_MODEL}:
@@ -284,11 +316,11 @@ def call_gemini_cli(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
             ["--model", GEMINI_CLI_REVIEW_MODEL, "--settings", json.dumps(settings),
              "--disable-slash-commands", "--mode", "plan", "--input-format", "stream-json",
              "--output-format", "stream-json", "--json-schema", json.dumps(external_review_json_schema(packet)),
-             "--print-timeout", "105s"],
-            input_text=request + "\n", timeout=120,
+             "--print-timeout", GEMINI_PRINT_TIMEOUT],
+            input_text=request + "\n", timeout=CLI_REVIEW_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("gemini_cli_response_timeout") from None
+    except subprocess.TimeoutExpired as error:
+        return cli_timeout_failure(error)
     try:
         events = [object_value(json.loads(line)) for line in result.stdout.splitlines() if line.strip()]
     except ValueError:
@@ -308,6 +340,9 @@ def call_gemini_cli(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
 
 
 def extract_gemini_cli_output(response: dict[str, Any]) -> str:
+    reject_cli_timeout(response, "gemini")
+    if response.get("finished_reason") == "print_timeout":
+        raise RuntimeError("gemini_cli_print_timeout")
     if response.get("cli_exit_code") != 0 or response.get("status") != "SUCCESS":
         raise RuntimeError("gemini_cli_failed")
     if response.get("model") != GEMINI_CLI_REVIEW_MODEL:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -85,7 +86,9 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
                 raw.write_text(json.dumps(altered))
                 self.assertTrue(verifier.live_pair_errors(status))
                 raw.write_bytes(original)
-                for mutation in ({"tool_steps": ["read_file"]}, {"use_g1_credits": True}, {"structured_output": []}):
+                for mutation in ({"tool_steps": ["read_file"]}, {"use_g1_credits": True}, {"structured_output": []},
+                                 {"finished_reason": "print_timeout"},
+                                 {"finished_reason": "print_timeout", "structured_output": payload}):
                     with self.subTest(mutation=mutation):
                         full.write_text(json.dumps({**envelopes["gemini"], **mutation}))
                         self.assertTrue(verifier.live_pair_errors(status))
@@ -456,6 +459,124 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
                 self.assertTrue(response_path.exists())
                 response = json.loads(response_path.read_text(encoding="utf-8"))
                 self.assertEqual(validate(response), [])
+
+
+
+class ExternalReviewTimeoutTest(unittest.TestCase):
+    """只以 mock 反例驗逾時與原件保存，不啟動 CLI 或外送資料。"""
+
+    def test_cli_timeout_partial_is_archived_before_rejection(self) -> None:
+        for provider in ("claude", "gemini"):
+            for stdout, stderr in ((None, None), ("partial 正文", "partial stderr"),
+                                   (b"partial\xffstdout", b"partial\xfestderr")):
+                with self.subTest(provider=provider, stdout=stdout), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    packet = root / "packet.json"
+                    data = sample_packet()
+                    packet.write_text(json.dumps(data))
+                    date = data["packet_date"]
+                    args = ["adapter", "--provider", provider, "--date", date,
+                            "--packet", str(packet), "--artifacts-dir", str(root)]
+                    if provider == "gemini":
+                        args.append("--gemini-cli")
+                    failure = subprocess.TimeoutExpired(
+                        ["fixture-cli", "MUST_NOT_LEAK_ARGV_OR_SCHEMA"], 600,
+                        output=stdout, stderr=stderr,
+                    )
+                    with (patch.object(sys, "argv", args),
+                          patch.object(api, "provider_available", return_value=True),
+                          patch.object(api, "claude_cli_path", return_value="/fixture/claude"),
+                          patch.object(api.subprocess, "run", side_effect=failure),
+                          patch.object(api, "agy_subprocess", side_effect=failure)):
+                        self.assertEqual(1, api.main())
+                    full = root / date / f"{provider}_api_response_{date}.json"
+                    self.assertTrue(full.is_file(), "逾時原件必須先落盤再拒絕")
+                    saved = json.loads(full.read_text())
+                    self.assertEqual({"type": "TimeoutExpired", "timeout_seconds": 600}, saved["failure"])
+                    self.assertIsNone(saved["cli_exit_code"])
+                    for key, original in (("partial_stdout", stdout), ("partial_stderr", stderr)):
+                        stream = saved[key]
+                        if original is None:
+                            self.assertIsNone(stream)
+                        elif isinstance(original, bytes):
+                            self.assertEqual("base64", stream["encoding"])
+                            self.assertEqual(original, base64.b64decode(stream["data"], validate=True))
+                        else:
+                            self.assertEqual({"encoding": "text", "data": original}, stream)
+                    collect = json.loads((root / date / f"{provider}_collect_status_{date}.json").read_text())
+                    self.assertEqual("FAILED", collect["status"])
+                    self.assertIn("TimeoutExpired", collect["errors"][0])
+                    self.assertIn("600", collect["errors"][0])
+                    self.assertNotIn("MUST_NOT_LEAK_ARGV_OR_SCHEMA", collect["errors"][0])
+                    self.assertFalse((root / date / f"{provider}_raw_{date}.txt").exists())
+
+    def test_print_timeout_native_is_saved_unchanged_and_never_accepted(self) -> None:
+        from scripts.external_review_provider_contract import gemini_cli_review_payload
+        data = sample_packet()
+        date = data["packet_date"]
+        valid = build_dry_run_review("gemini", date, data)
+        for body in ({"response": ""}, {"response": json.dumps(valid)},
+                     {"structured_output": valid, "response": json.dumps(valid)}):
+            with self.subTest(body_keys=list(body)), tempfile.TemporaryDirectory() as tmp:
+                envelope = {"status": "SUCCESS", "finished_reason": "print_timeout",
+                            "model": "gemini-4-neon-high", "cli_exit_code": 0,
+                            "step_types": ["user_input"], "tool_steps": [],
+                            "use_g1_credits": False, "usage": {"total_tokens": 0}, **body}
+                original = json.dumps(envelope, sort_keys=True)
+                self.assertIsNone(gemini_cli_review_payload(envelope))
+                with self.assertRaisesRegex(RuntimeError, "gemini_cli_print_timeout"):
+                    api.extract_gemini_cli_output(envelope)
+                self.assertEqual(original, json.dumps(envelope, sort_keys=True))
+                root = Path(tmp)
+                packet = root / "packet.json"
+                packet.write_text(json.dumps(data))
+                args = ["adapter", "--provider", "gemini", "--gemini-cli", "--date", date,
+                        "--packet", str(packet), "--artifacts-dir", str(root)]
+                with patch.object(sys, "argv", args), patch.object(api, "call_gemini_cli", return_value=envelope):
+                    self.assertEqual(1, api.main())
+                saved = json.loads((root / date / f"gemini_api_response_{date}.json").read_text())
+                self.assertEqual(envelope, saved)
+                collect = json.loads((root / date / f"gemini_collect_status_{date}.json").read_text())
+                self.assertEqual("FAILED", collect["status"])
+                self.assertEqual(["gemini_cli_print_timeout"], collect["errors"])
+                self.assertFalse((root / date / f"gemini_raw_{date}.txt").exists())
+
+    def test_wait_bounds_preserve_native_fields_and_request_constraints(self) -> None:
+        data = sample_packet()
+        date = data["packet_date"]
+        payload = build_dry_run_review("claude", date, data)
+        native = {"is_error": False, "modelUsage": {"claude-opus-4-8": {}},
+                  "structured_output": payload, "native_extra": "原樣"}
+        with (patch.object(api, "claude_cli_path", return_value="/fixture/claude"),
+              patch.object(api, "provider_available", return_value=True),
+              patch.object(api.subprocess, "run", return_value=subprocess.CompletedProcess(
+                  [], 0, json.dumps(native), "")) as run):
+            result = api.call_claude(date, data)
+        self.assertEqual({**native, "cli_exit_code": 0}, result)
+        self.assertEqual(payload, json.loads(api.extract_claude_output(result)))
+        self.assertEqual(600, run.call_args.kwargs["timeout"])
+        argv = run.call_args.args[0]
+        self.assertIn("--no-session-persistence", argv)
+        self.assertEqual("claude-opus-4-8", argv[argv.index("--model") + 1])
+        self.assertEqual("", argv[argv.index("--tools") + 1])
+        payload = build_dry_run_review("gemini", date, data)
+        native = {"status": "SUCCESS", "finished_reason": "STOP", "response": json.dumps(payload),
+                  "usage": {"total_tokens": 1}, "native_extra": "原樣"}
+        events = [{"event": "init", "init": {"model": "gemini-4-neon-high"}},
+                  {"event": "result", "result": native}]
+        with patch.object(api, "agy_subprocess", return_value=subprocess.CompletedProcess(
+                [], 0, "\n".join(map(json.dumps, events)), "")) as run:
+            result = api.call_gemini_cli(date, data)
+        self.assertEqual({**native, "model": "gemini-4-neon-high", "cli_exit_code": 0,
+                          "step_types": [], "tool_steps": [], "use_g1_credits": False}, result)
+        self.assertEqual(payload, json.loads(api.extract_gemini_cli_output(result)))
+        self.assertEqual(600, run.call_args.kwargs["timeout"])
+        argv = run.call_args.args[0]
+        self.assertEqual("570s", argv[argv.index("--print-timeout") + 1])
+        self.assertEqual("gemini-4-neon-high", argv[argv.index("--model") + 1])
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertIs(settings["useG1Credits"], False)
+        self.assertEqual([], settings["permissions"]["allow"])
 
 
 def sample_packet() -> dict:
