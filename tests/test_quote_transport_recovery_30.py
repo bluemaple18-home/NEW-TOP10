@@ -238,7 +238,8 @@ def test_one_market_transport_failure_cannot_become_partial_batch(monkeypatch, t
     monkeypatch.setattr(AsyncTWSEFetcher, 'fetch_daily_quotes', twse)
     monkeypatch.setattr(AsyncTPEXFetcher, 'fetch_daily_quotes', tpex)
     orchestrator = DataFetcherOrchestrator(str(tmp_path))
-    assert orchestrator.fetch_historical_data('2026-03-02', '2026-03-02').empty
+    with pytest.raises(RuntimeError, match=f'QUOTE_ACQUISITION_FAILED market={failed_market} date=20260302.*TimeoutError'):
+        orchestrator.fetch_historical_data('2026-03-02', '2026-03-02')
 
 
 def test_tpex_three_slots_exhausted_never_starts_fourth(monkeypatch):
@@ -323,3 +324,157 @@ def test_cancel_waits_for_sync_transport_close(monkeypatch, fetcher_type):
         asyncio.run(run())
     finally:
         release.set()
+
+
+@pytest.mark.parametrize('via_fallback', [False, True])
+@pytest.mark.parametrize('status', ['很抱歉，沒有符合條件的資料', '很抱歉，沒有符合條件的資料!'])
+def test_twse_timeout_then_explicit_no_data_does_not_retain_transport_failure(monkeypatch, via_fallback, status):
+    """備援已取得官方無資料回覆，不能沿用先前 timeout 當成擷取失敗。"""
+    payload = {'stat': status}
+    monkeypatch.setattr(data_fetcher.requests, 'get', lambda *_args, **_kwargs: SyncResponse(payload))
+    session = Session([TimeoutError()] if via_fallback else [PayloadResponse(payload)])
+    fetcher = AsyncTWSEFetcher(session)
+    assert asyncio.run(fetcher.fetch_daily_quotes('20260101')) is None
+    assert fetcher.failure_reason is None
+    assert fetcher.data_source_log == []
+
+
+@pytest.mark.parametrize('via_fallback', [False, True])
+@pytest.mark.parametrize('payload, reason', [
+    ({}, 'InvalidStatus'),
+    ({'stat': '系統忙碌'}, 'InvalidStatus'),
+    ({'stat': 'OK'}, 'InvalidQuoteTable'),
+    ({'stat': 'OK', 'tables': []}, 'InvalidQuoteTable'),
+    ({'stat': '很抱歉，沒有符合條件的資料!', 'date': '20251231'}, 'DateMismatch'),
+])
+def test_twse_unconfirmed_empty_payload_remains_failure(monkeypatch, via_fallback, payload, reason):
+    """未知空表、服務錯誤及錯日回覆均不能冒充休市。"""
+    monkeypatch.setattr(data_fetcher.requests, 'get', lambda *_args, **_kwargs: SyncResponse(payload))
+    session = Session([TimeoutError()] if via_fallback else [PayloadResponse(payload)])
+    fetcher = AsyncTWSEFetcher(session)
+    assert asyncio.run(fetcher.fetch_daily_quotes('20260101')) is None
+    assert reason in fetcher.failure_reason
+    assert fetcher.data_source_log == []
+
+
+@pytest.mark.parametrize('via_fallback', [False, True])
+@pytest.mark.parametrize('payload', [TimeoutError(), SyncResponse({}, status=503)])
+def test_twse_trading_day_failed_fallback_still_fails(monkeypatch, tmp_path, via_fallback, payload):
+    """交易日傳輸或 HTTP 失敗要從完整同步入口穿出。"""
+    no_sleep(monkeypatch)
+    def get(*_args, **_kwargs):
+        if isinstance(payload, BaseException):
+            raise payload
+        return payload
+    monkeypatch.setattr(data_fetcher.requests, 'get', get)
+    def async_get(self, url, **_kwargs):
+        if 'twse.com.tw' in url:
+            if via_fallback:
+                raise TimeoutError()
+            return PayloadResponse({}, status=403)
+        return Response()
+    monkeypatch.setattr(data_fetcher.aiohttp.ClientSession, 'get', async_get)
+    orchestrator = DataFetcherOrchestrator(str(tmp_path))
+    with pytest.raises(RuntimeError, match='QUOTE_ACQUISITION_FAILED market=TWSE date=20260302'):
+        orchestrator.fetch_historical_data('2026-03-02', '2026-03-02')
+
+
+def tpex_official_no_data_payload():
+    """主線實際 GET 20260101 核對的官方 metadata，僅保留本次判定欄位。"""
+    return {'stat': 'ok', 'date': '20260101', 'tables': [{
+        'title': '上櫃股票每日收盤行情(不含定價)', 'date': '115/01/01',
+        'totalCount': 0, 'data': [],
+    }]}
+
+
+@pytest.mark.parametrize('via_fallback', [False, True])
+def test_full_fetch_continues_after_confirmed_no_quotes_without_losing_next_day(monkeypatch, tmp_path, via_fallback):
+    """重現跨元旦回補，沿真實協調與解析入口驗證雙市場資料完整。"""
+    no_sleep(monkeypatch)
+    attempts = {}
+    sync_calls = []
+    next_day_tpex = asyncio.run(Response().json())
+    next_day_tpex['date'] = '115/01/02'
+    next_day_tpex['tables'][0]['date'] = '115/01/02'
+    def async_get(self, url, **kwargs):
+        params = kwargs['params']
+        if 'twse.com.tw' in url:
+            if params['date'] == '20260101':
+                raise TimeoutError()
+            payload = twse_payload('20260102')
+            payload['tables'][0]['fields'].append('成交金額')
+            payload['tables'][0]['data'][0].append('100000')
+            return PayloadResponse(payload)
+        date = params['d']
+        attempts[date] = attempts.get(date, 0) + 1
+        if date == '115/01/01':
+            if via_fallback:
+                raise reset_error()
+            return PayloadResponse(tpex_official_no_data_payload())
+        assert date == '115/01/02'
+        return PayloadResponse(next_day_tpex)
+    def sync_get(url, **kwargs):
+        sync_calls.append((url, kwargs['params']))
+        if 'twse.com.tw' in url:
+            return SyncResponse({'stat': '很抱歉，沒有符合條件的資料!'})
+        return SyncResponse(tpex_official_no_data_payload())
+    monkeypatch.setattr(data_fetcher.aiohttp.ClientSession, 'get', async_get)
+    monkeypatch.setattr(data_fetcher.requests, 'get', sync_get)
+    orchestrator = DataFetcherOrchestrator(str(tmp_path))
+    frame = orchestrator.fetch_historical_data('2026-01-01', '2026-01-02')
+    assert len(frame) == 2
+    assert set(frame['stock_id']) == {'2330', '6488'}
+    assert set(frame['market']) == {'TWSE', 'TPEX'}
+    assert set(frame['date']) == {pd.Timestamp('2026-01-02')}
+    assert not frame[['open', 'high', 'low', 'close', 'volume', 'value']].isna().any().any()
+    assert [(row['date'], row['source'], row['records']) for row in orchestrator.all_source_logs] == [
+        ('20260102', 'TWSE', 1), ('20260102', 'TPEX', 1),
+    ]
+    assert attempts['115/01/01'] == (2 if via_fallback else 1)
+    assert len(sync_calls) == (2 if via_fallback else 1)
+
+
+@pytest.mark.parametrize('payload', [{}, {'tables': []}])
+@pytest.mark.parametrize('via_fallback', [False, True])
+def test_tpex_unknown_empty_payload_cannot_become_twse_only_batch(monkeypatch, tmp_path, payload, via_fallback):
+    """未知空表必須沿完整同步入口失敗，不能漏掉全部上櫃股票。"""
+    no_sleep(monkeypatch)
+    def async_get(self, url, **kwargs):
+        if 'twse.com.tw' in url:
+            return PayloadResponse(twse_payload())
+        assert kwargs['params']['d'] == '115/03/02'
+        if via_fallback:
+            raise TimeoutError()
+        return PayloadResponse(payload)
+    def sync_get(url, **kwargs):
+        assert 'tpex.org.tw' in url and kwargs['params']['d'] == '115/03/02'
+        return SyncResponse(payload)
+    monkeypatch.setattr(data_fetcher.aiohttp.ClientSession, 'get', async_get)
+    monkeypatch.setattr(data_fetcher.requests, 'get', sync_get)
+    orchestrator = DataFetcherOrchestrator(str(tmp_path))
+    with pytest.raises(RuntimeError, match='QUOTE_ACQUISITION_FAILED market=TPEX date=20260302.*InvalidQuoteTable'):
+        orchestrator.fetch_historical_data('2026-03-02', '2026-03-02')
+
+
+@pytest.mark.parametrize('via_fallback', [False, True])
+@pytest.mark.parametrize('scope, key, value', [
+    ('root', 'stat', None), ('root', 'date', None), ('root', 'date', '20251231'),
+    ('table', 'date', None), ('table', 'date', '114/12/31'),
+    ('table', 'title', '其他統計'), ('table', 'totalCount', None),
+    ('table', 'totalCount', 1), ('table', 'totalCount', False), ('table', 'data', None),
+])
+def test_tpex_incomplete_no_data_evidence_is_failure(monkeypatch, via_fallback, scope, key, value):
+    """日期、行情表與零筆數證據缺一不可，主路及備援使用相同判定。"""
+    no_sleep(monkeypatch)
+    payload = tpex_official_no_data_payload()
+    target = payload if scope == 'root' else payload['tables'][0]
+    if value is None:
+        target.pop(key)
+    else:
+        target[key] = value
+    monkeypatch.setattr(data_fetcher.requests, 'get', lambda *_args, **_kwargs: SyncResponse(payload))
+    session = Session([TimeoutError(), TimeoutError()] if via_fallback else [PayloadResponse(payload)])
+    fetcher = AsyncTPEXFetcher(session)
+    assert asyncio.run(fetcher.fetch_daily_quotes('20260101')) is None
+    assert fetcher.failure_reason is not None
+    assert fetcher.data_source_log == []

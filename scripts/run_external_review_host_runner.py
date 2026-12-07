@@ -105,21 +105,18 @@ def main() -> int:
     if not set(providers).issubset(expected_providers) or len(set(providers)) != len(providers):
         print("EXTERNAL_REVIEW_PROVIDER_SELECTION_INVALID", file=sys.stderr)
         return 1
-    if args.provider_mode != "browser" and not (args.dry_run_provider_api or args.skip_provider_submit):
-        from external_review_api_provider import provider_available
-
-        try:
-            missing = [
-                provider for provider in providers
-                if not provider_available(provider, transport=provider_transport(provider, args.provider_mode))
-            ]
-        except OSError:
-            print("EXTERNAL_REVIEW_API_CREDENTIALS_UNREADABLE", file=sys.stderr)
-            return 1
-        if missing:
-            print("EXTERNAL_REVIEW_PROVIDERS_UNAVAILABLE " + ",".join(missing), file=sys.stderr)
-            return 1
     artifacts_dir = resolve_project_path(args.artifacts_dir)
+    if args.dry_run_provider_api:
+        raw_root = os.environ.get("TMP_ARTIFACT_ROOT", "")
+        scratch = Path(raw_root).resolve() if raw_root else None
+        if (os.environ.get("AI_CORE_TMP_ARTIFACT_ACTIVE") != "1" or scratch is None
+                or not scratch.is_relative_to("/Volumes")
+                or not (scratch / ".tmp-artifact-manifest.json").is_file()
+                or not artifacts_dir.resolve().is_relative_to(scratch)):
+            print("EXTERNAL_REVIEW_DRY_RUN_REQUIRES_OWNED_EXTERNAL_ARTIFACTS", file=sys.stderr)
+            return 1
+        args.skip_fog_map_handoff = True
+        args.skip_ops_report = True
     automation_status = read_json_if_exists(artifacts_dir / "automation_status.json")
     run_date = args.date or str(automation_status.get("run_date") or datetime.now().date().isoformat())
 
@@ -134,6 +131,9 @@ def main() -> int:
         return 1
     previous_status = read_json_if_exists(status_path)
     if args.skip_provider_submit:
+        if previous_status and previous_status.get("provider_mode", "browser") != args.provider_mode:
+            print("EXTERNAL_REVIEW_ARCHIVE_PROVIDER_MISMATCH", file=sys.stderr)
+            return 1
         # 在覆寫本輪 status 前先保全／核對既有精確 pin；不把無來源 raw 採認成舊證據。
         pinned_packet = artifacts_dir / "external_review" / run_date / f"review_packet_{run_date}.json"
         expected = previous_status.get("packet_identity")
@@ -142,7 +142,7 @@ def main() -> int:
             return 1
         if previous_status.get("provider_dispatch") == "parallel":
             # 已封存的雙路回件只重驗原件，保留個別回件與當輪狀態。
-            if previous_status.get("provider_mode") != args.provider_mode or set(providers) != set(expected_providers):
+            if set(providers) != set(expected_providers):
                 print("EXTERNAL_REVIEW_ARCHIVE_PROVIDER_MISMATCH", file=sys.stderr)
                 return 1
             result = run_command([python_bin(), "scripts/verify_external_review_host_runner.py",
@@ -207,6 +207,13 @@ def main() -> int:
                     skip_research_quota=True,
                 )
             return 0
+
+        if args.provider_mode != "browser" and not (args.dry_run_provider_api or args.skip_provider_submit):
+            from external_review_api_provider import provider_available
+            missing = [provider for provider in providers
+                       if not provider_available(provider, transport=provider_transport(provider, args.provider_mode))]
+            if missing:
+                raise RuntimeError("EXTERNAL_REVIEW_PROVIDERS_UNAVAILABLE " + ",".join(missing))
 
         packet_path = artifacts_dir / "external_review" / run_date / f"review_packet_{run_date}.json"
         manifest_path = artifacts_dir / "external_review" / run_date / f"review_packet_manifest_{run_date}.json"

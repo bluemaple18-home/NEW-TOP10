@@ -18,6 +18,12 @@ from scripts.storage_validation import fog_research_worker as helper
 from tests.test_external_fog_revalidation import tiny_source
 
 
+@pytest.fixture
+def tmp_path(tmp_path_factory):
+    """沿既有 boundary 測試配置，避免 numbered current symlink 累積。"""
+    return tmp_path_factory.mktemp("shared-" + uuid.uuid4().hex, numbered=False)
+
+
 @pytest.fixture(autouse=True)
 def restore_tempfile_route(monkeypatch):
     """in-process CLI 探針結束後還原外層 lifecycle 的 tempfile 路由。"""
@@ -665,3 +671,104 @@ def test_output_capacity_failure_denies_before_spawn(shared, monkeypatch, case):
         print(json.dumps({"root": str(fixture), "device": device, "case": case,
                           "reason_code": capacity["reason_code"],
                           "file_count": len(files), "files": files}), flush=True)
+
+
+@pytest.mark.parametrize("job", ["fog-research-worker", "daily", None])
+def test_network_contract_rejected_before_inherited_spawn(tmp_path, monkeypatch, job):
+    from app import storage_safety as guard
+    from scripts.storage_validation import boundary
+    source, sandbox = tmp_path / "source", tmp_path / "sandbox"
+    source.mkdir()
+    sandbox.mkdir()
+    monkeypatch.setattr(boundary, "owned_write_contract", lambda root: {"allow_network": True})
+    monkeypatch.setattr(guard, "_inherited_validation_probe", lambda *a: pytest.fail("不得啟動 probe"))
+    with pytest.raises(ValueError, match="僅允許 external-review"):
+        guard._validation_spawn_command(sandbox, source, [sys.executable], job=job)
+
+
+def test_review_shared_source_keeps_real_trusted_loader(shared, monkeypatch):
+    from scripts.storage_validation import boundary
+    source, sandbox, marker, contract = shared
+    entrypoint = sandbox / "scripts/review_fixture.py"
+    entrypoint.write_text("pass\n")
+    payload = json.loads(contract.read_text())
+    payload.update(job="external-review", entrypoint=str(entrypoint.relative_to(sandbox)),
+                   entrypoint_sha256=hashlib.sha256(entrypoint.read_bytes()).hexdigest(), argv=[])
+    contract.write_text(json.dumps(payload))
+    manual = json.loads(marker.read_text())
+    manual["jobs"] = ["external-review"]
+    manual["trusted_entrypoints"] = {"external-review": {
+        "contract_path": str(contract.relative_to(sandbox)),
+        "contract_sha256": hashlib.sha256(contract.read_bytes()).hexdigest()}}
+    marker.write_text(json.dumps(manual))
+    monkeypatch.setattr(boundary, "owned_write_contract", lambda root: {"allow_network": True})
+    monkeypatch.setattr(boundary, "owned_validation_paths", lambda *paths: sandbox)
+    calls = []
+    monkeypatch.setattr(cli, "run_guarded_job", lambda *a, **kw: calls.append((a, kw)) or 78)
+    args = cli_args(shared)
+    args[args.index("--job") + 1] = "external-review"
+    with mock.patch.dict(os.environ):
+        assert cli.main(args) == 78
+    assert calls[0][1]["trusted_validation_entrypoint"].job == "external-review"
+    assert calls[0][1]["validation_context"]["source_input_root"] == str(source)
+    assert not (source / "logs").exists()
+    contract.write_text("{}")
+    with pytest.raises(RuntimeError, match="digest"):
+        cli.main(args)
+    assert len(calls) == 1
+
+
+def test_fog_cli_rejects_network_before_guard(shared, monkeypatch):
+    from scripts.storage_validation import boundary
+    monkeypatch.setattr(boundary, "owned_validation_paths", lambda *paths: shared[1])
+    monkeypatch.setattr(boundary, "owned_write_contract", lambda root: {"allow_network": True})
+    monkeypatch.setattr(cli, "run_guarded_job", lambda *a, **kw: pytest.fail("不得進入 guard"))
+    with pytest.raises(ValueError, match="僅允許 external-review"):
+        cli.main(cli_args(shared))
+    assert not (shared[1] / "logs").exists()
+
+
+def native_review_network_contract_probe():
+    """由 exact-owned network lifecycle 啟動；僅測 loopback 與隔離，不呼叫 provider。"""
+    import socket
+    from app import storage_safety as guard
+    from scripts.storage_validation import boundary
+    root = Path(os.environ["TMP_ARTIFACT_ROOT"])
+    source = Path(__file__).resolve().parents[1]
+    evidence = root / "validation_evidence"
+    evidence.mkdir()
+    contract = boundary.owned_write_contract(root)
+    assert contract["allow_network"] is True
+    for key in (*FIELDS, *(k for k in os.environ if k.startswith("AI_CORE_CACHE_")), "TOP10_EXTERNAL_CACHE_ROOT"):
+        os.environ.pop(key, None)
+    assert boundary.owned_validation_paths(root) == root
+    command = [sys.executable, "-I", "-B", "-c", "pass"]
+    assert guard._validation_spawn_command(root, source, command, job="external-review") == command
+    try:
+        guard._validation_spawn_command(root, source, command, job="fog-research-worker")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("FOG 不得繼承 network")
+    # 原生 marker、source、sibling 拒寫已由同一 inherited probe 檢查。
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        with socket.create_connection(server.getsockname(), timeout=2) as client:
+            client.sendall(b"owned-loopback")
+            connection, _ = server.accept()
+            with connection:
+                assert connection.recv(64) == b"owned-loopback"
+    gate = boundary.core_module("runtime_cache_capacity_gate")
+    original = gate.ManagedCache.owned_root_profile
+    with mock.patch.object(gate.ManagedCache, "owned_root_profile", side_effect=lambda path, **kw: original(path)):
+        try:
+            boundary.owned_write_contract(root)
+        except ValueError as exc:
+            assert "profile" in str(exc)
+        else:
+            raise AssertionError("profile 能力不符必須拒絕")
+    proof = json.loads((root / "logs/storage_safety/inherited-confinement.json").read_text())
+    proof.update(loopback=True, no_nested_seatbelt=True, fog_network_denied=True,
+                 capability_digest_mismatch_denied=True, provider_requests=0)
+    (evidence / "network-contract.json").write_text(json.dumps(proof, sort_keys=True))

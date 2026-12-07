@@ -307,15 +307,18 @@ def main(argv: list[str] | None = None) -> int:
     guard_root = PROJECT_ROOT
     shared_source = args.action == "validate-run" and args.sandbox_root is not None
     if args.action == "validate-run":
-        from scripts.storage_validation.boundary import owned_validation_paths
+        from scripts.storage_validation.boundary import owned_validation_paths, owned_write_contract
 
-        owned_validation_paths(
-            args.sandbox_root if shared_source else PROJECT_ROOT,
-            args.sandbox_input_root, args.sandbox_output_root,
-        )
+        validation_root = args.sandbox_root if shared_source else PROJECT_ROOT
+        owned_validation_paths(validation_root, args.sandbox_input_root, args.sandbox_output_root)
+        inherited = owned_write_contract(validation_root)
+        if inherited and inherited.get("allow_network", False) and args.job != "external-review":
+            raise ValueError("network exact-root 僅允許 external-review validation")
     if shared_source:
-        if args.job != "fog-research-worker":
-            raise ValueError("shared-source 僅允許 Fog")
+        if args.job not in {"fog-research-worker", "external-review"}:
+            raise ValueError("shared-source 僅允許 Fog 或 external-review")
+        if args.job == "external-review" and not (inherited and inherited.get("allow_network") is True):
+            raise ValueError("external-review shared-source 要求已驗 network exact-root")
         source = _existing_lexical_directory(args.source_input_root, "source_input_root")
         guard_root = _existing_lexical_directory(args.sandbox_root, "sandbox_root")
         if source != PROJECT_ROOT.resolve():
@@ -367,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
             marker,
             args.entrypoint_contract,
         )
-        if shared_source:
+        if shared_source and args.job == "fog-research-worker":
             legacy_workload = validate_fog_pinned_argv(trusted_entrypoint, source, guard_root)
             if legacy_workload:
                 job_policy = replace(

@@ -97,18 +97,42 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
         self.assertEqual("ACCEPTED", normalized["status"])
         self.assertEqual([], validate(normalized))
 
-    def test_paid_run_does_not_create_host_attempt_if_either_key_missing(self) -> None:
+    def test_unavailable_provider_is_recorded_after_daily_without_submit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             args = ["run_external_review_host_runner", "--date", "2026-12-03",
-                    "--artifacts-dir", tmp, "--provider-mode", "api"]
+                    "--artifacts-dir", tmp, "--provider-mode", "api",
+                    "--skip-fog-map-handoff", "--skip-ops-report"]
             with (
                 patch.object(sys, "argv", args),
+                patch.object(host, "wait_for_daily_ok", return_value=True),
                 patch("external_review_api_provider.api_credential",
                       side_effect=lambda provider: "fixture-gemini" if provider == "gemini" else ""),
                 patch.object(host, "run_command") as run,
             ):
                 self.assertEqual(1, host.main())
                 run.assert_not_called()
+            receipt = json.loads((Path(tmp) / "host_runner/2026-12-03/host_runner_status_2026-12-03.json").read_text())
+            self.assertEqual("FAILED", receipt["status"])
+            self.assertIn("EXTERNAL_REVIEW_PROVIDERS_UNAVAILABLE chatgpt", receipt["notes"])
+
+    def test_missing_daily_skips_before_provider_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["run_external_review_host_runner", "--date", "2026-12-03",
+                    "--artifacts-dir", tmp, "--provider-mode", "claude",
+                    "--skip-fog-map-handoff", "--skip-ops-report"]
+            with (
+                patch.object(sys, "argv", args),
+                patch("external_review_api_provider.provider_available") as probe,
+            ):
+                self.assertEqual(0, host.main())
+                probe.assert_not_called()
+
+    def test_dry_run_refuses_canonical_artifacts_before_creating_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["run_external_review_host_runner", "--date", "2026-12-03",
+                    "--artifacts-dir", tmp, "--provider-mode", "claude", "--dry-run-provider-api"]
+            with patch.object(sys, "argv", args), patch.dict(os.environ, {"AI_CORE_TMP_ARTIFACT_ACTIVE": ""}):
+                self.assertEqual(1, host.main())
             self.assertFalse((Path(tmp) / "host_runner").exists())
 
     def test_cli_pair_dispatches_together_and_saves_each_result(self) -> None:
@@ -142,9 +166,10 @@ class ExternalReviewApiProviderTest(unittest.TestCase):
                     failure_saved.set()
 
             args = ["run_external_review_host_runner", "--date", date, "--artifacts-dir", str(artifacts),
-                    "--provider-mode", "claude", "--dry-run-provider-api", "--skip-fog-map-handoff"]
+                    "--provider-mode", "claude", "--skip-fog-map-handoff"]
             with (
                 patch.object(sys, "argv", args),
+                patch("external_review_api_provider.provider_available", return_value=True),
                 patch.object(host, "wait_for_daily_ok", return_value=True),
                 patch.object(host, "run_checked") as run,
                 patch.object(host, "run_provider", side_effect=collect) as providers,

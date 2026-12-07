@@ -5,14 +5,34 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from scripts.run_external_review_host_runner import run_provider, write_host_summary
 from scripts.verify_external_review_host_runner import validate_status, validate_summary
+from scripts import verify_external_review_host_runner as verifier
 
 
 class ExternalReviewHostRunnerSummaryTest(unittest.TestCase):
+    def test_portable_archive_resolves_unchanged_original_paths_and_refuses_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp).resolve() / "archive"
+            archive.mkdir()
+            original = Path("/Volumes/retired-owner/artifacts")
+            target = archive / "external_review/2001-01-02/gemini_raw_2001-01-02.txt"
+            target.parent.mkdir(parents=True)
+            target.write_text("封存原文")
+            with (
+                patch.object(verifier, "SOURCE_ARTIFACT_ROOT", original),
+                patch.object(verifier, "ARCHIVE_ARTIFACT_ROOT", archive),
+            ):
+                self.assertEqual(target, verifier.resolve_path(original / target.relative_to(archive)))
+                with self.assertRaises(ValueError):
+                    verifier.resolve_path(Path("/outside/other-receipt.json"))
+                with self.assertRaises(ValueError):
+                    verifier.resolve_path(original / "../other-receipt.json")
+
     def test_write_host_summary_derives_validity_from_external_provider_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             summary_path = Path(tmp) / "host_runner_summary.json"

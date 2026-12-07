@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -182,6 +183,9 @@ def provider_available(provider: str, *, transport: str = "api") -> bool:
     return (
         result.returncode == 0 and isinstance(data, dict) and data.get("loggedIn") is True
         and data.get("authMethod") == "claude.ai" and data.get("apiProvider") == "firstParty"
+        and (not os.environ.get("TOP10_CLAUDE_ACCOUNT_SHA256")
+             or hashlib.sha256(str(data.get("email", "")).strip().lower().encode()).hexdigest()
+             == os.environ["TOP10_CLAUDE_ACCOUNT_SHA256"])
     )
 
 
@@ -232,11 +236,20 @@ def agy_subprocess(args: list[str], *, timeout: int, input_text: str = "") -> su
     api_vars = {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"}
     env = {key: value for key, value in os.environ.items() if key not in api_vars}
     with tempfile.TemporaryDirectory(prefix="top10-agy-", dir=tmpdir) as workdir:
-        return subprocess.run(
-            [executable, "--log-file", str(Path(workdir) / "agy.log"), *args],
+        logfile = Path(workdir) / "agy.log"
+        result = subprocess.run(
+            [executable, "--log-file", str(logfile), *args],
             input=input_text, cwd=workdir, env=env, capture_output=True, text=True,
             timeout=timeout, check=False,
         )
+        expected = os.environ.get("TOP10_GEMINI_ACCOUNT_SHA256")
+        if expected:
+            diagnostic = logfile.read_text(errors="replace") if logfile.is_file() else ""
+            accounts = {hashlib.sha256(email.lower().encode()).hexdigest()
+                        for email in re.findall(r"applyAuthResult: email=(\S+) authMethod=consumer", diagnostic)}
+            if accounts != {expected}:
+                raise RuntimeError("gemini_cli_account_identity_mismatch")
+        return result
 
 
 def gemini_cli_model_available() -> bool:
@@ -281,8 +294,13 @@ def call_gemini_cli(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
     if len(init) != 1 or len(final) != 1:
         raise RuntimeError(f"gemini_cli_incomplete_stream exit={result.returncode}")
     # 只保存模型與最終回覆，不把 CLI 附帶的讀取或推理事件寫入研究產物。
-    receipt = {key: final[0].get(key) for key in ("status", "conversation_id", "usage", "structured_output")}
-    return {**receipt, "model": init[0].get("model"), "cli_exit_code": result.returncode}
+    steps = [object_value(event.get("step_update")) for event in events if event.get("event") == "step_update"]
+    step_types = sorted({str(step.get("step_type")) for step in steps})
+    tools = set(list_value(init[0].get("tools")))
+    tool_steps = [kind for kind in step_types
+                  if kind in tools or kind in {"tool_call", "tool_result", "tool_invocation"}]
+    return {**final[0], "model": init[0].get("model"), "cli_exit_code": result.returncode,
+            "step_types": step_types, "tool_steps": tool_steps, "use_g1_credits": False}
 
 
 def extract_gemini_cli_output(response: dict[str, Any]) -> str:
@@ -290,6 +308,8 @@ def extract_gemini_cli_output(response: dict[str, Any]) -> str:
         raise RuntimeError("gemini_cli_failed")
     if response.get("model") != GEMINI_CLI_REVIEW_MODEL:
         raise RuntimeError("gemini_cli_model_identity_mismatch")
+    if response.get("tool_steps"):
+        raise RuntimeError("gemini_cli_unexpected_tool_activity")
     structured = response.get("structured_output")
     if not isinstance(structured, dict):
         raise RuntimeError("gemini_cli_structured_output_missing")

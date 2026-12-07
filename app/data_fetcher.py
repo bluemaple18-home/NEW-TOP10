@@ -191,8 +191,6 @@ class AsyncTWSEFetcher:
         if not isinstance(data, dict):
             self.failure_reason = 'category=payload exception_type=InvalidPayload'
             return None
-        if data.get('stat') != 'OK':
-            return None
         dt = datetime.strptime(date, '%Y%m%d')
         expected_dates = {date, dt.strftime('%Y/%m/%d'), dt.strftime('%Y-%m-%d'),
                           f'{dt.year - 1911}/{dt.month:02d}/{dt.day:02d}'}
@@ -205,6 +203,17 @@ class AsyncTWSEFetcher:
             logger.warning('TWSE 回應日期不符 date=%s response_dates=%s', date, response_dates)
             return None
 
+        # 只有官方明示的無資料狀態可解除前次傳輸失敗；空物件或服務錯誤仍須失敗。
+        status = str(data.get('stat', '')).strip().rstrip('!！。')
+        if status == '很抱歉，沒有符合條件的資料':
+            self.failure_reason = None
+            logger.info('TWSE 官方回覆無符合資料 date=%s', date)
+            return None
+        if status != 'OK':
+            self.failure_reason = 'category=payload exception_type=InvalidStatus'
+            return None
+
+        self.failure_reason = 'category=payload exception_type=InvalidQuoteTable'
         target_table = None
         if 'tables' in data:
             for table in data['tables']:
@@ -251,7 +260,10 @@ class AsyncTWSEFetcher:
             if col in df.columns:
                 df[col] = df[col].astype(str).str.replace(',', '').replace('--', 'NaN')
                 df[col] = pd.to_numeric(df[col], errors='coerce')
-        return df.dropna(subset=['close'])
+        df = df.dropna(subset=['close'])
+        if not df.empty:
+            self.failure_reason = None
+        return df
 
     def _record_success(self, date: str, records: int, method: str) -> None:
         self.data_source_log.append({
@@ -344,6 +356,8 @@ class AsyncTPEXFetcher:
                     date, attempt,
                 )
                 return None
+            # 未知空表與解析後空表預設失敗；只有完整官方零筆數證據可解除。
+            self.failure_reason = 'category=payload exception_type=InvalidQuoteTable'
             response_dates = []
             if data.get('date') is not None:
                 response_dates.append(str(data['date']).strip())
@@ -358,6 +372,19 @@ class AsyncTPEXFetcher:
                     date, response_dates, attempt,
                 )
                 return None
+            quote_tables = [table for table in data.get('tables', [])
+                            if isinstance(table, dict) and '每日收盤行情' in str(table.get('title', ''))]
+            if len(quote_tables) == 1:
+                table = quote_tables[0]
+                if (data.get('stat') == 'ok'
+                        and str(data.get('date', '')).strip() in expected_dates
+                        and str(table.get('date', '')).strip() in expected_dates
+                        and str(table.get('title', '')).strip() == '上櫃股票每日收盤行情(不含定價)'
+                        and type(table.get('totalCount')) is int and table['totalCount'] == 0
+                        and table.get('data') == []):
+                    self.failure_reason = None
+                    logger.info('TPEX 官方回覆無符合資料 date=%s', date)
+                    return None
             df = self._extract_quote_table(data)
             if df is None or df.empty:
                 if attempt > 1:
@@ -378,6 +405,7 @@ class AsyncTPEXFetcher:
                     logger.warning("TPEX 重試後無有效行情 date=%s stage=quote_filter attempt=%s/3", date, attempt)
                 return None
             df['date'] = dt
+            self.failure_reason = None
             
             self.data_source_log.append({
                 'date': date,
@@ -392,6 +420,7 @@ class AsyncTPEXFetcher:
             return df
             
         except Exception as e:
+            self.failure_reason = f'category=payload exception_type={type(e).__name__}'
             logger.error(f"擷取 TPEX {date} 失敗: {e}")
             return None
 
@@ -558,9 +587,8 @@ class DataFetcherOrchestrator:
                 
         except Exception as e:
             logger.error(f"Async fetch failed: {e}")
-            if self.reused_daily_close is not None:
-                raise
-            return pd.DataFrame()
+            # 保留市場、日期與失敗分類，避免下游只看到空表缺欄位。
+            raise
             
         finally:
             # Save logs or cleanup (optional)

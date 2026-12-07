@@ -32,6 +32,10 @@
     <dict>
         <key>TOP10_EXTERNAL_REVIEW_PROVIDER_MODE</key>
         <string>claude</string>
+        <key>TOP10_CLAUDE_ACCOUNT_SHA256</key>
+        <string>4534485e2f3fc9ea8882e4911af48195bdd10be23ed537580dfd9dfa9fd19b4c</string>
+        <key>TOP10_GEMINI_ACCOUNT_SHA256</key>
+        <string>03ebbfef62320e25af2d4b515aa6cdacc99399abfc40b8e12602967c008b0222</string>
     </dict>
 
     <key>RunAtLoad</key>

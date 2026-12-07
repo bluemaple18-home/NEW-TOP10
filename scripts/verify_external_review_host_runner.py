@@ -9,7 +9,10 @@ import json
 from pathlib import Path
 from typing import Any
 
-from external_review_provider_contract import REVIEW_PROVIDER_MODES, provider_artifact_errors, review_providers
+from external_review_provider_contract import (
+    CLAUDE_REVIEW_MODEL, GEMINI_CLI_REVIEW_MODEL, REVIEW_PROVIDER_MODES,
+    provider_artifact_errors, provider_transport, review_providers,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -17,6 +20,8 @@ STATUS_SCHEMA_VERSION = "external-review-host-runner-status.v1"
 SUMMARY_SCHEMA_VERSION = "external-review-host-runner-summary.v1"
 STATUS_VALUES = {"OK", "PARTIAL", "FAILED", "SKIPPED", "RUNNING"}
 PROVIDER_VALUES = {"OK", "FAILED", "SKIPPED", "PENDING"}
+SOURCE_ARTIFACT_ROOT: Path | None = None
+ARCHIVE_ARTIFACT_ROOT: Path | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,14 +29,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--status", required=True, type=Path, help="host_runner_status_YYYY-MM-DD.json")
     parser.add_argument("--summary", default=None, type=Path, help="host_runner_summary_YYYY-MM-DD.json")
     parser.add_argument("--require-success", action="store_true", help="要求 status 為 OK 或 PARTIAL")
+    parser.add_argument("--require-live", action="store_true", help="要求兩家正式 CLI 回件均通過")
+    parser.add_argument("--artifact-root", type=Path, help="驗證完整搬移的封存副本，原始回執 bytes 保持不變")
     return parser.parse_args()
 
 
 def main() -> int:
+    global SOURCE_ARTIFACT_ROOT, ARCHIVE_ARTIFACT_ROOT
+    SOURCE_ARTIFACT_ROOT = ARCHIVE_ARTIFACT_ROOT = None
     args = parse_args()
     status_path = resolve_path(args.status)
     payload = read_json(status_path)
+    if args.artifact_root is not None:
+        destination = args.artifact_root.resolve(strict=True)
+        original = Path(str(payload.get("host_runner_status_path", "")))
+        day = payload.get("run_date")
+        if (not destination.is_dir() or not original.is_absolute()
+                or original.parent.name != day or original.parent.parent.name != "host_runner"
+                or original.name != f"host_runner_status_{day}.json"
+                or status_path.resolve() != destination / "host_runner" / day / original.name):
+            raise ValueError("封存根與原始 host 回執路徑不符")
+        SOURCE_ARTIFACT_ROOT, ARCHIVE_ARTIFACT_ROOT = original.parents[2], destination
     errors = validate_status(payload, status_path, require_success=args.require_success)
+    if args.require_live and not errors:
+        errors.extend(live_pair_errors(payload))
 
     summary_path = resolve_path(args.summary) if args.summary else resolve_optional_path(payload.get("host_runner_summary_path"))
     if summary_path:
@@ -66,7 +87,10 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
     check_list(payload.get("notes"), "notes", errors)
 
     expected_status = repo_relative(status_path)
-    if payload.get("host_runner_status_path") != expected_status:
+    saved_status = payload.get("host_runner_status_path")
+    if ARCHIVE_ARTIFACT_ROOT is not None:
+        saved_status = repo_relative(resolve_path(Path(str(saved_status))))
+    if saved_status != expected_status:
         errors.append(f"host_runner_status_path: expected {expected_status}, got {payload.get('host_runner_status_path')}")
 
     parallel = payload.get("provider_dispatch") == "parallel"
@@ -122,6 +146,34 @@ def validate_status(payload: Any, status_path: Path, *, require_success: bool) -
             if (full_response is None or not full_response.is_file()
                     or hashlib.sha256(full_response.read_bytes()).hexdigest() != provider_payload.get("full_response_sha256")):
                 errors.append(f"{provider}.full_response: missing receipt or SHA-256 mismatch")
+    return errors
+
+
+def live_pair_errors(status: dict[str, Any]) -> list[str]:
+    if (status.get("status") != "OK" or status.get("provider_mode") != "claude"
+            or status.get("provider_dispatch") != "parallel" or status.get("summary_verified") is not True):
+        return ["live: expected a complete parallel CLI pair"]
+    errors = []
+    for provider in review_providers("claude"):
+        state = status[provider]
+        if state.get("status") != "OK":
+            errors.append(f"{provider}.status: live receipt required")
+            continue
+        receipt = read_json(resolve_path(Path(state["collect_status_path"])))
+        envelope = read_json(resolve_path(Path(state["full_response_path"])))
+        if (receipt.get("dry_run") is not False or receipt.get("provider") != provider
+                or receipt.get("review_date") != status.get("run_date")
+                or receipt.get("packet_identity") != status.get("packet_identity")
+                or receipt.get("provider_mode") != provider_transport(provider, "claude")):
+            errors.append(f"{provider}.collect_status: expected the live transport and exact packet")
+        if provider == "claude":
+            model_ok = (envelope.get("cli_exit_code") == 0 and envelope.get("is_error") is False
+                and isinstance(envelope.get("modelUsage"), dict) and set(envelope["modelUsage"]) == {CLAUDE_REVIEW_MODEL})
+        else:
+            model_ok = (envelope.get("cli_exit_code") == 0 and envelope.get("status") == "SUCCESS"
+                        and envelope.get("model") == GEMINI_CLI_REVIEW_MODEL)
+        if not model_ok or not isinstance(envelope.get("structured_output"), dict):
+            errors.append(f"{provider}.full_response: expected native model and structured output")
     return errors
 
 
@@ -268,6 +320,14 @@ def resolve_optional_path(value: Any) -> Path | None:
 
 
 def resolve_path(path: Path) -> Path:
+    if ARCHIVE_ARTIFACT_ROOT is not None and SOURCE_ARTIFACT_ROOT is not None:
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("封存回執只接受已核對的絕對來源路徑")
+        relative = path.relative_to(SOURCE_ARTIFACT_ROOT)
+        mapped = ARCHIVE_ARTIFACT_ROOT / relative
+        if mapped.resolve() != mapped:
+            raise ValueError("封存內容不得透過 symlink 指向其他位置")
+        return mapped
     return path if path.is_absolute() else PROJECT_ROOT / path
 
 

@@ -135,7 +135,10 @@ def owned_write_contract(sandbox: Path) -> dict | None:
         raise ValueError("exact-root manifest 超限")
     manifest = json.loads((root / ".tmp-artifact-manifest.json").read_text())
     info = root.stat()
-    profile = gate.ManagedCache.owned_root_profile(root)
+    allow_network = contract.get("allow_network", False) if isinstance(contract, dict) else None
+    if type(allow_network) is not bool:
+        raise ValueError("exact-root network 能力必須是 bool")
+    profile = gate.ManagedCache.owned_root_profile(root, allow_network=allow_network)
     identity = lifecycle.repo_identity(owner)
     if (common.is_relative_to(root) or not isinstance(contract, dict)
             or marker.get("root") != str(root) or marker.get("status") != "active"

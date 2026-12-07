@@ -154,7 +154,8 @@ def resolve_output(value: str | None, date_text: str) -> Path:
     if value:
         path = Path(value)
         return path if path.is_absolute() else PROJECT_ROOT / path
-    return PROJECT_ROOT / "artifacts" / "external_review" / date_text / f"provider_preflight_{date_text}.json"
+    root = Path(os.environ.get("TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT", str(PROJECT_ROOT / "artifacts" / "external_review")))
+    return root / date_text / f"provider_preflight_{date_text}.json"
 
 
 def repo_path(path: Path) -> str:

@@ -14,11 +14,19 @@ if [ ! -x "$PYTHON_BIN" ]; then
 fi
 
 RUN_DATE="${TOP10_RUN_DATE:-$(date +%F)}"
-LOG_DIR="$PROJECT_DIR/logs"
+LOG_DIR="${TOP10_EXTERNAL_REVIEW_LOG_DIR:-$PROJECT_DIR/logs}"
+if [ -n "${TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT:-}" ] && [ -z "${TOP10_EXTERNAL_REVIEW_LOG_DIR:-}" ]; then
+  LOG_DIR="$(dirname "$(dirname "$TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT")")/logs"
+fi
 if [ -z "${TOP10_EXTERNAL_REVIEW_OUTPUT_ROOT:-}" ]; then
   ARTIFACTS_DIR="$PROJECT_DIR/artifacts"
   REVIEW_ROOT="$ARTIFACTS_DIR/external_review"
-  if [ ! -d "$ARTIFACTS_DIR" ] || [ "$(cd "$ARTIFACTS_DIR" && pwd -P)" != "$ARTIFACTS_DIR" ] || [ -L "$REVIEW_ROOT" ]; then
+  if [ -L "$ARTIFACTS_DIR" ] || [ -L "$REVIEW_ROOT" ]; then
+    echo "external review preflight requires canonical artifacts root" >&2
+    exit 64
+  fi
+  mkdir -p "$ARTIFACTS_DIR"
+  if [ "$(cd "$ARTIFACTS_DIR" && pwd -P)" != "$ARTIFACTS_DIR" ]; then
     echo "external review preflight requires canonical artifacts root" >&2
     exit 64
   fi

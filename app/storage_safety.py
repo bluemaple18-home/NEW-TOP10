@@ -1736,6 +1736,8 @@ def _validation_spawn_command(
     sandbox_root: Path,
     source_root: Path,
     command: Sequence[str],
+    *,
+    job: str | None = None,
 ) -> list[str]:
     """驗證 macOS Seatbelt 能阻擋 scope 外寫入，再回傳受限 child command。"""
 
@@ -1751,7 +1753,10 @@ def _validation_spawn_command(
         raise RuntimeError("VALIDATION_CONFINEMENT_UNAVAILABLE")
 
     from scripts.storage_validation.boundary import owned_write_contract
-    if owned_write_contract(sandbox_root) is not None:
+    inherited = owned_write_contract(sandbox_root)
+    if inherited is not None:
+        if inherited.get("allow_network", False) and job != "external-review":
+            raise ValueError("network exact-root 僅允許 external-review validation")
         _inherited_validation_probe(sandbox_root, source_root)
         return list(command)
 
@@ -2995,7 +3000,7 @@ def run_guarded_job(
                 max_files=PROTECTED_SNAPSHOT_MAX_FILES,
                 deadline_seconds=observation_deadline_seconds,
             )
-            spawn_command = _validation_spawn_command(root, protected_root, trusted_command)
+            spawn_command = _validation_spawn_command(root, protected_root, trusted_command, job=policy.job)
         rotating_log = RotatingLog(
             runtime_dir / f"{policy.job}.log",
             global_policy.log_max_bytes,
