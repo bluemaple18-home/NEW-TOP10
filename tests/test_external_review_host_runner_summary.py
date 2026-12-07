@@ -33,6 +33,28 @@ class ExternalReviewHostRunnerSummaryTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verifier.resolve_path(original / "../other-receipt.json")
 
+    def test_live_verifier_rejects_a_gemini_receipt_with_tool_activity(self) -> None:
+        status = {"status": "OK", "provider_mode": "claude", "provider_dispatch": "parallel",
+                  "summary_verified": True, "run_date": "2001-01-02", "packet_identity": "p"}
+        for provider in ("claude", "gemini"):
+            status[provider] = {"status": "OK", "collect_status_path": f"/{provider}-collect.json",
+                                "full_response_path": f"/{provider}-full.json"}
+
+        def receipt(path):
+            provider = path.name.split("-")[0]
+            if "collect" in path.name:
+                return {"dry_run": False, "provider": provider, "review_date": "2001-01-02",
+                        "packet_identity": "p", "provider_mode": "claude_cli" if provider == "claude" else "agy_cli"}
+            if provider == "claude":
+                return {"cli_exit_code": 0, "is_error": False, "modelUsage": {"claude-opus-4-8": {}},
+                        "structured_output": {}}
+            return {"cli_exit_code": 0, "status": "SUCCESS", "model": "gemini-4-neon-high",
+                    "structured_output": {}, "tool_steps": ["read_file"], "use_g1_credits": False}
+
+        with patch.object(verifier, "read_json", side_effect=receipt):
+            errors = verifier.live_pair_errors(status)
+        self.assertEqual(["gemini.full_response: expected native model and structured output"], errors)
+
     def test_write_host_summary_derives_validity_from_external_provider_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             summary_path = Path(tmp) / "host_runner_summary.json"

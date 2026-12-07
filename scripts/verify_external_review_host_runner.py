@@ -171,7 +171,8 @@ def live_pair_errors(status: dict[str, Any]) -> list[str]:
                 and isinstance(envelope.get("modelUsage"), dict) and set(envelope["modelUsage"]) == {CLAUDE_REVIEW_MODEL})
         else:
             model_ok = (envelope.get("cli_exit_code") == 0 and envelope.get("status") == "SUCCESS"
-                        and envelope.get("model") == GEMINI_CLI_REVIEW_MODEL)
+                        and envelope.get("model") == GEMINI_CLI_REVIEW_MODEL
+                        and envelope.get("tool_steps") == [] and envelope.get("use_g1_credits") is False)
         if not model_ok or not isinstance(envelope.get("structured_output"), dict):
             errors.append(f"{provider}.full_response: expected native model and structured output")
     return errors
