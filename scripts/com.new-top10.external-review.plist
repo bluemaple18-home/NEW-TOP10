@@ -66,6 +66,26 @@
 
     <key>EnvironmentVariables</key>
     <dict>
+        <key>AI_CORE_DIR</key>
+        <string>/Users/mattkuo/ai-core</string>
+        <key>PATH</key>
+        <string>__PROJECT_DIR__/.venv/bin:/Users/mattkuo/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONDONTWRITEBYTECODE</key>
+        <string>1</string>
+        <key>AI_CORE_CACHE_MODE</key>
+        <string>directory</string>
+        <key>AI_CORE_CACHE_VOLUME</key>
+        <string>/Volumes/VibeCode</string>
+        <key>AI_CORE_CACHE_VOLUME_UUID</key>
+        <string>30802630-CBA5-404D-8045-7B9952C7658D</string>
+        <key>AI_CORE_CACHE_ROOT</key>
+        <string>/Volumes/VibeCode/Development/Managed-Caches/ai-core</string>
+        <key>AI_CORE_CACHE_MAX_BYTES</key>
+        <string>2147483648</string>
+        <key>AI_CORE_CACHE_MAX_FILES</key>
+        <string>50000</string>
+        <key>AI_CORE_CACHE_RESERVED_OTHER_BYTES</key>
+        <string>11195506688</string>
         <key>TOP10_EXTERNAL_REVIEW_PROVIDER_MODE</key>
         <string>claude</string>
         <key>TOP10_SKIP_FOG_MAP_HANDOFF</key>

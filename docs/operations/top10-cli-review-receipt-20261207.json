@@ -8,7 +8,7 @@
     "uv.lock",
     "pyproject.toml"
   ],
-  "qualification_delta": "資格旗標／依據、兩行測試fixture，以及排程env對齊已驗host的skip-fog/skip-quota參數；app與其餘執行程式不變",
+  "qualification_delta": "資格旗標／依據、兩行fixture，以及Review排程env：skip-fog/skip-quota對齊已驗host；補齊Daily既有directory-cache十項環境，app與其餘執行程式不變",
   "cycles": {
     "daily": [
       {
@@ -152,5 +152,17 @@
     "fog_map_handoff": false,
     "research_quota": false,
     "basis": "與兩個成功週期的host-command參數相同，僅送審/核對/保存"
+  },
+  "launch_environment_repair": {
+    "cause": "正式Review缺少Daily既有directory-cache環境，首跑EXTERNAL_CACHE_STARTUP_FAILED且未spawn child",
+    "change": "沿用同一Daily十項cache/path環境，不改容量/停損門檻",
+    "evidence": {
+      "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-review-sample-recovered-20261207/result.json",
+      "sha256": "abc7c12e3676b8792af4dd16803a6a4a4b06bc44fa8548365e76d709067bae97"
+    },
+    "readiness_cycles": 2,
+    "provider_requests": 0,
+    "limitation": "無模型readiness，只證啟動/即時資源採樣/PGquiescence；今日業務回件另驗",
+    "retained_failed_probe": "原/usr/bin/true結束過快造成MISSING_VALID_LIVE_RESOURCE_SAMPLE，child0且quiescent；固定具名歸檔後改sleep30，失敗不計PASS"
   }
 }
