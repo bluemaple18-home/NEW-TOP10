@@ -15,6 +15,20 @@ CLAUDE_REVIEW_MODEL = "claude-opus-4-8"
 GEMINI_CLI_REVIEW_MODEL = "gemini-4-neon-high"
 
 
+def gemini_cli_review_payload(envelope: dict[str, Any]) -> dict[str, Any] | None:
+    """只讀取原生完整 JSON 回覆；不補欄位、不修正分數或改寫 receipt。"""
+    structured = envelope.get("structured_output")
+    if isinstance(structured, dict):
+        return structured
+    if structured is not None or not isinstance(envelope.get("response"), str):
+        return None
+    try:
+        payload = json.loads(envelope["response"])
+    except (ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def provider_transport(provider: str, mode: str) -> str:
     if mode == "browser":
         return "browser"

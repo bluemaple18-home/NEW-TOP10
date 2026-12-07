@@ -24,6 +24,77 @@ from scripts.run_external_review_host_runner import run_provider
 
 
 class ExternalReviewApiProviderTest(unittest.TestCase):
+    def test_gemini_native_terminal_reply_keeps_contract_and_rejects_tools(self) -> None:
+        packet = sample_packet()
+        payload = build_dry_run_review("gemini", packet["packet_date"], packet)
+        events = [
+            {"event": "init", "init": {"model": "gemini-4-neon-high", "tools": ["finish", "read_file"]}},
+            {"event": "step_update", "step_update": {"step_type": "finish"}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": json.dumps(payload)}},
+        ]
+        result = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)), "")
+        with patch.object(api, "agy_subprocess", return_value=result) as run:
+            receipt = api.call_gemini_cli(packet["packet_date"], packet)
+        self.assertEqual([], receipt["tool_steps"])
+        self.assertEqual(["finish"], receipt["step_types"])
+        self.assertNotIn("structured_output", receipt)
+        self.assertEqual(payload, json.loads(api.extract_gemini_cli_output(receipt)))
+        content = json.loads(run.call_args.kwargs["input_text"])["message"]["content"]
+        self.assertIn(json.dumps(api.external_review_json_schema(packet), ensure_ascii=False), content)
+        self.assertIn("0 到 5", content)
+        with self.assertRaisesRegex(RuntimeError, "unexpected_tool"):
+            api.extract_gemini_cli_output({**receipt, "tool_steps": ["read_file"]})
+        for body in ("```json\n{}\n```", "[]", "{", "null", "plain text"):
+            with self.subTest(body=body), self.assertRaisesRegex(RuntimeError, "structured_output_missing"):
+                api.extract_gemini_cli_output({**receipt, "response": body})
+        payload["quality"]["risk_control"] = 70
+        raw = api.extract_gemini_cli_output({**receipt, "response": json.dumps(payload)})
+        rejected = normalize_payload("gemini", packet["packet_date"], payload, raw, packet)
+        self.assertEqual("REJECTED", rejected["status"])
+        self.assertIn("quality.risk_control", rejected["reason"])
+
+    def test_live_verifier_binds_native_json_body_and_rejects_invalid_reply(self) -> None:
+        from scripts import verify_external_review_host_runner as verifier
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status = {"status": "OK", "provider_mode": "claude", "provider_dispatch": "parallel",
+                      "summary_verified": True, "run_date": "2026-12-03", "packet_identity": "fixed"}
+            envelopes = {}
+            for provider, transport in (("claude", "claude_cli"), ("gemini", "agy_cli")):
+                payload = build_dry_run_review(provider, "2026-12-03", sample_packet())
+                raw, full, collect = [root / (provider + suffix) for suffix in (".txt", ".json", "-collect.json")]
+                raw.write_text(json.dumps(payload))
+                envelope = ({"cli_exit_code": 0, "is_error": False,
+                             "modelUsage": {"claude-opus-4-8": {}}, "structured_output": payload}
+                            if provider == "claude" else
+                            {"cli_exit_code": 0, "status": "SUCCESS", "model": "gemini-4-neon-high",
+                             "tool_steps": [], "use_g1_credits": False, "response": json.dumps(payload)})
+                full.write_text(json.dumps(envelope))
+                collect.write_text(json.dumps({"dry_run": False, "provider": provider,
+                    "review_date": status["run_date"], "packet_identity": "fixed", "provider_mode": transport}))
+                status[provider] = {"status": "OK", "raw_path": str(raw),
+                                    "full_response_path": str(full), "collect_status_path": str(collect)}
+                envelopes[provider] = envelope
+            with patch.object(verifier, "SOURCE_ARTIFACT_ROOT", None), patch.object(verifier, "ARCHIVE_ARTIFACT_ROOT", None):
+                self.assertEqual([], verifier.live_pair_errors(status))
+                raw = Path(status["gemini"]["raw_path"])
+                full = Path(status["gemini"]["full_response_path"])
+                original = raw.read_bytes()
+                altered = json.loads(original)
+                altered["overall"]["score"] = 1
+                raw.write_text(json.dumps(altered))
+                self.assertTrue(verifier.live_pair_errors(status))
+                raw.write_bytes(original)
+                for mutation in ({"tool_steps": ["read_file"]}, {"use_g1_credits": True}, {"structured_output": []}):
+                    with self.subTest(mutation=mutation):
+                        full.write_text(json.dumps({**envelopes["gemini"], **mutation}))
+                        self.assertTrue(verifier.live_pair_errors(status))
+                invalid = json.loads(original)
+                invalid["quality"]["risk_control"] = 70
+                raw.write_text(json.dumps(invalid))
+                full.write_text(json.dumps({**envelopes["gemini"], "response": json.dumps(invalid)}))
+                self.assertTrue(verifier.live_pair_errors(status))
+
     def test_gemini_cli_account_pin_accepts_native_log_versions_and_rejects_unknown(self) -> None:
         expected = hashlib.sha256(b"approved@example.invalid").hexdigest()
         cases = (

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from external_review_provider_contract import (
-    CLAUDE_REVIEW_MODEL, GEMINI_CLI_REVIEW_MODEL, SUPPORTED_REVIEW_PROVIDERS,
+    CLAUDE_REVIEW_MODEL, GEMINI_CLI_REVIEW_MODEL, SUPPORTED_REVIEW_PROVIDERS, gemini_cli_review_payload,
 )
 from rewrite_clawd_publish_message_llm import DEFAULT_ENV_FILE, load_env_file, split_values
 from verify_external_review_packet import validate_packet
@@ -274,7 +274,10 @@ def call_gemini_cli(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
         ]},
     }
     prompt = (reviewer_instructions("gemini", review_date) + " 請直接輸出結果，不要使用任何工具。\n\n"
-              + review_input(packet))
+              + review_input(packet)
+              + "\n以下是完整輸出 JSON Schema，必須逐欄符合，不得省略。"
+                "quality 的五項分數必須為 0 到 5 的整數；overall.score 才是 0 到 100。\n"
+              + json.dumps(external_review_json_schema(packet), ensure_ascii=False))
     request = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False)
     try:
         result = agy_subprocess(
@@ -299,7 +302,7 @@ def call_gemini_cli(review_date: str, packet: dict[str, Any]) -> dict[str, Any]:
     step_types = sorted({str(step.get("step_type")) for step in steps})
     tools = set(list_value(init[0].get("tools")))
     tool_steps = [kind for kind in step_types
-                  if kind in tools or kind in {"tool_call", "tool_result", "tool_invocation"}]
+                  if kind != "finish" and (kind in tools or kind in {"tool_call", "tool_result", "tool_invocation"})]
     return {**final[0], "model": init[0].get("model"), "cli_exit_code": result.returncode,
             "step_types": step_types, "tool_steps": tool_steps, "use_g1_credits": False}
 
@@ -311,8 +314,8 @@ def extract_gemini_cli_output(response: dict[str, Any]) -> str:
         raise RuntimeError("gemini_cli_model_identity_mismatch")
     if response.get("tool_steps"):
         raise RuntimeError("gemini_cli_unexpected_tool_activity")
-    structured = response.get("structured_output")
-    if not isinstance(structured, dict):
+    structured = gemini_cli_review_payload(response)
+    if structured is None:
         raise RuntimeError("gemini_cli_structured_output_missing")
     return json.dumps(structured, ensure_ascii=False)
 

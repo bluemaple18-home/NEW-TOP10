@@ -11,7 +11,7 @@ from typing import Any
 
 from external_review_provider_contract import (
     CLAUDE_REVIEW_MODEL, GEMINI_CLI_REVIEW_MODEL, REVIEW_PROVIDER_MODES,
-    provider_artifact_errors, provider_transport, review_providers,
+    provider_artifact_errors, provider_transport, review_providers, gemini_cli_review_payload,
 )
 
 
@@ -173,8 +173,15 @@ def live_pair_errors(status: dict[str, Any]) -> list[str]:
             model_ok = (envelope.get("cli_exit_code") == 0 and envelope.get("status") == "SUCCESS"
                         and envelope.get("model") == GEMINI_CLI_REVIEW_MODEL
                         and envelope.get("tool_steps") == [] and envelope.get("use_g1_credits") is False)
-        if not model_ok or not isinstance(envelope.get("structured_output"), dict):
+        review = (envelope.get("structured_output") if provider == "claude"
+                  else gemini_cli_review_payload(envelope))
+        if not model_ok or not isinstance(review, dict):
             errors.append(f"{provider}.full_response: expected native model and structured output")
+        elif provider == "gemini" and not isinstance(envelope.get("structured_output"), dict):
+            from verify_external_review_contract import validate
+            raw = read_json(resolve_path(Path(state["raw_path"])))
+            if raw != review or validate(review):
+                errors.append("gemini.full_response: native JSON body must match validated raw reply")
     return errors
 
 
