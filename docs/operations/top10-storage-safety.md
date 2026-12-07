@@ -221,6 +221,33 @@ child 的 `TMPDIR`、uv／XDG／Matplotlib cache 與 joblib temp 都被收斂到
 `logs/storage_safety/runtime/<job>/`。wrapper 不改寫 `HOME`，也不把下載型 cache
 散落到其他專案。
 
+### Daily 手動 shared-source exact-owned 驗證（2026-12-07；待原生驗收）
+
+只限 `validate-run --job daily --sandbox-root <真 lifecycle root>`，必須繼承既有
+`--external-only --owned-root-writes-only` **無 network** parent。原 `owned_write_contract`
+重驗 parent 身分、持鎖、容量 admission、卷與 profile；wide、假 marker、network 均拒絕。
+沿既有 inherited probe 驗 source／sibling／marker 拒寫，不 nested sandbox_apply，
+不修改 Core 或正式 `run`／排程；Fog 與 external-review 的條件及 256 MiB 限制維持原樣。
+
+source 必須是 root 外 canonical 唯讀 source，且是執行 CLI 的 PROJECT_ROOT；root 本身是
+無 `.git` 的 guard/output。trusted entrypoint／contract 仍在 root 內，digest 與 argv 必須登記。
+Daily 原 job ceiling、RSS/swap、retention 及原 meter/write paths 不刪減，也不套 256 MiB cap；
+只在此手動分支額外計量既有 scripts/validation/validation_evidence，以及 adapter 必寫的
+`tmp`、`evidence`，後兩處同步登記寫入。父層較小 demand 仍獨立約束，不構成提高容量核准。
+
+可由原 prepare 入口先建立候選 code-only checkout，驗過 prepare 後，再由 Mainline 在無正式
+writer 時明示建立三個 regular hardlink：features.parquet、latest_lgbm.pkl、tradable_universe.csv。
+這是手動 source 準備，含輸入後不再宣稱通過 code-only clean_code；沿原
+`validate_runtime_environment` 驗版本與重用環境，再核具名輸入 hash/device/inode，嚴禁 chmod／utime
+共用 inode。hardlink 會改 link count/ctime，不能稱 metadata 零副作用；不啟用此 source 為正式 runtime。
+source 在真正寫入 root 外，由 inherited probe 與原隔離保護；payload 只寫 owned root。
+控制子程序清除 AI_CORE_CACHE_*、TOP10_EXTERNAL_CACHE_ROOT、PYTHONPATH，保留真 lifecycle 身分；
+不改 marker、不偽造 cache 契約。新 source/候選須重綁 SHA，不沿用前輪批准。
+
+原兩次失敗不撤回：probe1 在共享 cache 環境拒絕；probe2 在 nested sandbox_apply 被原生
+`forbidden-sandbox-reinit` 拒絕，尚未啟動 child。不得重試 wide。此修復仍待 Mainline 原生
+probe、兩輪完整 capacity cycle、負例與 cleanup 驗收；單元測試或 AST 不代表原生通過。
+
 ## 門檻與停損
 
 - 啟動前主機保留：主機總容量的 `10%`；不得另設較高固定 GiB 下限。

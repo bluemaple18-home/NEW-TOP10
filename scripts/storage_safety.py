@@ -315,8 +315,10 @@ def main(argv: list[str] | None = None) -> int:
         if inherited and inherited.get("allow_network", False) and args.job != "external-review":
             raise ValueError("network exact-root 僅允許 external-review validation")
     if shared_source:
-        if args.job not in {"fog-research-worker", "external-review"}:
-            raise ValueError("shared-source 僅允許 Fog 或 external-review")
+        if args.job not in {"fog-research-worker", "external-review", "daily"}:
+            raise ValueError("shared-source 僅允許 Fog、external-review 或手動 daily")
+        if args.job == "daily" and not (inherited and inherited.get("allow_network") is False):
+            raise ValueError("daily shared-source 要求已驗無 network exact-root")
         if args.job == "external-review" and not (inherited and inherited.get("allow_network") is True):
             raise ValueError("external-review shared-source 要求已驗 network exact-root")
         source = _existing_lexical_directory(args.source_input_root, "source_input_root")
@@ -329,13 +331,17 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("shared-source 不得覆寫 source policy")
     global_policy, job_policy, rules = load_policy(resolve_policy(args.policy), args.job)
     if shared_source:
-        # 此手動驗證卡只可收緊既有 job；外層 lifecycle 的較小預算仍獨立生效。
-        # 把入口／manifest／匯出證據也計入，不能只計工作負載的 artifacts。
+        # Daily 保留原 job 預算；外層 lifecycle 的較小 demand 仍獨立生效。
+        # 原 adapter 寫 owned/tmp、owned/evidence，僅手動 Daily 登記並計量這兩處。
+        infrastructure = ("tmp", "evidence") if args.job == "daily" else ()
         job_policy = replace(
             job_policy,
-            max_bytes=min(job_policy.max_bytes, 256 * 1024**2),
+            max_bytes=(job_policy.max_bytes if args.job == "daily"
+                       else min(job_policy.max_bytes, 256 * 1024**2)),
             meter_paths=tuple(dict.fromkeys((*job_policy.meter_paths,
-                                            "scripts", "validation", "validation_evidence"))),
+                                            "scripts", "validation", "validation_evidence", *infrastructure))),
+            registered_write_paths=(tuple(dict.fromkeys((*job_policy.registered_write_paths, *infrastructure)))
+                                    if infrastructure else job_policy.registered_write_paths),
         )
     if args.action == "measure":
         sample = take_sample(PROJECT_ROOT, job_policy)

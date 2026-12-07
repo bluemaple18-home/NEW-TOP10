@@ -772,3 +772,90 @@ def native_review_network_contract_probe():
     proof.update(loopback=True, no_nested_seatbelt=True, fog_network_denied=True,
                  capability_digest_mismatch_denied=True, provider_requests=0)
     (evidence / "network-contract.json").write_text(json.dumps(proof, sort_keys=True))
+
+
+@pytest.fixture
+def daily_shared(shared):
+    """沿原 shared-source trust schema，只切換驗證 job，不執行 pipeline。"""
+    source, sandbox, marker, contract = shared
+    payload = json.loads(contract.read_text())
+    payload["job"] = "daily"
+    contract.write_text(json.dumps(payload))
+    payload = json.loads(marker.read_text())
+    payload["jobs"] = ["daily"]
+    registration = payload["trusted_entrypoints"].pop("fog-research-worker")
+    registration["contract_sha256"] = hashlib.sha256(contract.read_bytes()).hexdigest()
+    payload["trusted_entrypoints"]["daily"] = registration
+    marker.write_text(json.dumps(payload))
+    return shared
+
+
+def daily_args(daily_shared):
+    args = cli_args(daily_shared)
+    args[args.index("--job") + 1] = "daily"
+    return args
+
+
+def test_daily_shared_exact_keeps_full_policy_and_meters_adapter_paths(daily_shared, monkeypatch):
+    """只驗 CLI dispatch；真 parent identity／Seatbelt 仍交 Mainline 原生驗收。"""
+    from dataclasses import replace
+    from scripts.storage_validation import boundary
+    source, sandbox, _, _ = daily_shared
+    original = cli.load_policy(cli.DEFAULT_POLICY, "daily")[1]
+    monkeypatch.setattr(boundary, "owned_write_contract", lambda _: {"allow_network": False})
+    calls = []
+    monkeypatch.setattr(cli, "run_guarded_job", lambda *args, **kwargs: calls.append((args, kwargs)) or 78)
+    with mock.patch.dict(os.environ):
+        assert cli.main(daily_args(daily_shared)) == 78
+    args, kwargs = calls[0]
+    actual = args[2]
+    assert args[0] == sandbox
+    assert actual.max_bytes == original.max_bytes > 256 * 1024**2
+    assert replace(actual, meter_paths=original.meter_paths,
+                   registered_write_paths=original.registered_write_paths) == original
+    assert set(actual.meter_paths) == set(original.meter_paths) | {
+        "scripts", "validation", "validation_evidence", "tmp", "evidence"}
+    assert set(actual.registered_write_paths) == set(original.registered_write_paths) | {"tmp", "evidence"}
+    assert kwargs["validation_only"] is True
+    assert kwargs["validation_context"]["source_input_root"] == str(source)
+    assert kwargs["validation_context"]["shared_source"] is True
+    assert kwargs["trusted_validation_entrypoint"].sandbox_root == sandbox
+    assert kwargs["trigger_type"] == "validation"
+    assert not (source / "logs").exists()
+
+
+@pytest.mark.parametrize("contract", [None, {}, {"allow_network": True}, {"allow_network": 0}])
+def test_daily_shared_refuses_wide_missing_or_network_before_guard(daily_shared, monkeypatch, contract):
+    from scripts.storage_validation import boundary
+    monkeypatch.setattr(boundary, "owned_write_contract", lambda _: contract)
+    calls = []
+    monkeypatch.setattr(cli, "run_guarded_job", lambda *a, **k: calls.append(a))
+    with pytest.raises(ValueError, match="network|exact-root"):
+        cli.main(daily_args(daily_shared))
+    assert calls == []
+
+
+def test_daily_shared_keeps_fake_owner_rejection(daily_shared, monkeypatch):
+    from scripts.storage_validation import boundary
+    def reject(_):
+        raise ValueError("exact-root owner/scope/profile 契約不符")
+    monkeypatch.setattr(boundary, "owned_write_contract", reject)
+    with mock.patch.object(cli, "run_guarded_job") as guarded:
+        with pytest.raises(ValueError, match="owner/scope/profile"):
+            cli.main(daily_args(daily_shared))
+    guarded.assert_not_called()
+
+
+
+def test_daily_formal_run_retains_original_policy(shared, monkeypatch):
+    """正式 run 不走新手動接縫，不重寫 policy 或 root。"""
+    source, _, _, _ = shared
+    original = cli.load_policy(cli.DEFAULT_POLICY, "daily")[1]
+    calls = []
+    monkeypatch.setattr(cli, "run_guarded_job", lambda *args, **kwargs: calls.append((args, kwargs)) or 78)
+    assert cli.main(["run", "--job", "daily", "--", "/usr/bin/true"]) == 78
+    args, kwargs = calls[0]
+    assert args[0] == source
+    assert args[2] == original
+    assert kwargs["validation_only"] is False
+    assert kwargs["validation_context"] is None
