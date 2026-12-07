@@ -163,6 +163,15 @@
     "readiness_cycles": 2,
     "provider_requests": 0,
     "limitation": "無模型readiness，只證啟動/即時資源採樣/PGquiescence；今日業務回件另驗",
-    "retained_failed_probe": "原/usr/bin/true結束過快造成MISSING_VALID_LIVE_RESOURCE_SAMPLE，child0且quiescent；固定具名歸檔後改sleep30，失敗不計PASS"
+    "retained_failed_probe": "原/usr/bin/true結束過快造成MISSING_VALID_LIVE_RESOURCE_SAMPLE，child0且quiescent；固定具名歸檔後改sleep30，失敗不計PASS",
+    "cli_path": {
+      "cause": "正式launchd未繼承互動nvm PATH，Claude unavailable；兩家在建packet與dispatch前停止，未送模型",
+      "change": "僅Review PATH加入已驗v24.12.0 bin，原toolchain自行解析NODE_BIN",
+      "doctor": {
+        "path": "/Volumes/VibeCode/Development/TOP10-Checks/TOP10-STORAGE-LIFECYCLE-20261118/evidence/top10-review-cli-path-doctor-20261207/result.json",
+        "sha256": "ca5b3389122d382b5b3dfda712e394f46b7e347c4bf8ec8c6c5540e99c584e35"
+      },
+      "coverage": "最小HOME/USER/LOGNAME/SHELL/TMPDIR加候選plist env，原guard→既有兩CLI登入/帳號pin/模型availability preflight；guardOK且PGquiescent，review_packet_sent false"
+    }
   }
 }

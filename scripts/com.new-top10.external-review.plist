@@ -69,7 +69,7 @@
         <key>AI_CORE_DIR</key>
         <string>/Users/mattkuo/ai-core</string>
         <key>PATH</key>
-        <string>__PROJECT_DIR__/.venv/bin:/Users/mattkuo/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>__PROJECT_DIR__/.venv/bin:/Users/mattkuo/.nvm/versions/node/v24.12.0/bin:/Users/mattkuo/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>PYTHONDONTWRITEBYTECODE</key>
         <string>1</string>
         <key>AI_CORE_CACHE_MODE</key>
